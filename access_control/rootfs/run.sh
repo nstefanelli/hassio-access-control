@@ -7,6 +7,7 @@ set -e
 # Default config values. Overridden below based on environment.
 LOG_LEVEL=info
 USE_SUPERVISOR=true
+RELOCK_AFTER_HA_OUTAGE=false
 # Internal container port — kept in sync with config.yaml's `ports` key
 # and the `webui` / `watchdog` URL fragments.
 PORT=8080
@@ -24,11 +25,15 @@ PORT=8080
 if bashio::supervisor.ping >/dev/null 2>&1; then
     LOG_LEVEL=$(bashio::config 'log_level')
     USE_SUPERVISOR=$(bashio::config 'use_supervisor_api')
+    if bashio::config.true 'relock_after_ha_outage'; then
+        RELOCK_AFTER_HA_OUTAGE=true
+    fi
 elif [ -f /data/options.json ]; then
     bashio::log.warning \
         "Supervisor API unreachable; reading /data/options.json directly"
     LOG_LEVEL=$(jq -r '.log_level // "info"' /data/options.json)
     USE_SUPERVISOR=$(jq -r '.use_supervisor_api // true' /data/options.json)
+    RELOCK_AFTER_HA_OUTAGE=$(jq -r '.relock_after_ha_outage // false' /data/options.json)
 else
     bashio::log.warning \
         "No Supervisor and no /data/options.json — using defaults \
@@ -41,6 +46,10 @@ fi
 # of erroring.
 : "${LOG_LEVEL:=info}"
 : "${USE_SUPERVISOR:=true}"
+
+# Strict post-HA-outage re-lock (legacy behaviour); off by default. See
+# hub_sync.py — the app adopts HA's reported lock state after an outage.
+export ACCESS_CONTROL_RELOCK_AFTER_HA_OUTAGE="${RELOCK_AFTER_HA_OUTAGE}"
 
 # Persistence: /data is the add-on's persistent volume (survives updates).
 export DATA_DIR=/data

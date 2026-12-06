@@ -161,6 +161,11 @@ async def _persist_resolved_secret_key_metadata(
 # HA push wiring helpers
 # ---------------------------------------------------------------------------
 
+def _env_flag(name: str) -> bool:
+    """Parse a boolean add-on option exported by run.sh (default False)."""
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _hub_sync_poll_interval(ha_client, manager=None) -> float:
     """Choose the hub-sync loop's sleep for the next iteration.
 
@@ -1251,6 +1256,12 @@ async def _lifespan_inner(app: FastAPI):
             # RelockManager (constructed just above) when an external HA unlock
             # is observed on a synced lock.
             relock_manager_getter=lambda: app.state.relock_manager,
+            # Add-on option relock_after_ha_outage (default false): restore
+            # the 1.8.0-and-earlier behaviour of forcing synced HA locks locked when
+            # Home Assistant returns from an outage/restart.
+            relock_after_ha_outage=_env_flag(
+                "ACCESS_CONTROL_RELOCK_AFTER_HA_OUTAGE"
+            ),
         )
 
         async def _enforce_hub_lockdown() -> None:

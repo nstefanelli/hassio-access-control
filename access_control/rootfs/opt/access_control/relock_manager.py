@@ -570,8 +570,11 @@ class RelockManager:
             lock_name,
             max(0.0, time.time() - deadline),
         )
+        # Recovery path (startup / HA recovery / sweep): the lock may already
+        # have been locked by a person or automation while the deadline was
+        # overdue. Never re-throw a bolt HA already reports locked.
         ok = await self._call_ha_lock(
-            entity_id, lock_name, deadline=deadline
+            entity_id, lock_name, deadline=deadline, skip_if_locked=True
         )
         if not ok:
             # Retain the durable row for the next recovery sweep, and keep the
@@ -767,9 +770,16 @@ class RelockManager:
         *,
         deadline: float,
         owner_task: asyncio.Task | None = None,
+        skip_if_locked: bool = False,
     ) -> bool:
         """
         Call ha_client.lock() with bounded retries. Returns True on success.
+
+        ``skip_if_locked`` (overdue recovery only) first reads HA and treats an
+        exact ``locked`` report as success without issuing a command, so an
+        HA restart never physically re-throws an already-locked deadbolt.
+        Any other reading (unlocked, unavailable, read failure) proceeds to
+        the normal lock command, preserving the overdue re-lock guarantee.
 
         Each attempt takes the entity lock through exact-state confirmation,
         but releases the app-wide write barrier immediately after the service
@@ -785,6 +795,23 @@ class RelockManager:
             command_entity_lock = self._command_entity_lock(entity_id)
             async with command_entity_lock:
                 async with operation_lock:
+                    if skip_if_locked and attempt == 1:
+                        ha = self._get_ha()
+                        try:
+                            already = (
+                                ha is not None
+                                and await ha.get_entity_state(entity_id)
+                                == "locked"
+                            )
+                        except Exception:
+                            already = False
+                        if already:
+                            _LOGGER.info(
+                                "Overdue re-lock for %s satisfied: HA already "
+                                "reports locked (no command sent)",
+                                lock_name,
+                            )
+                            return True
                     async with AsyncExitStack() as ha_lease_stack:
                         async with self._physical_command_barrier():
                             async with self._lock:

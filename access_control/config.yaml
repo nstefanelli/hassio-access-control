@@ -34,8 +34,10 @@ panel_admin: true
 options:
   log_level: info
   use_supervisor_api: true
+  relock_after_ha_outage: false
 schema:
   log_level: list(trace|debug|info|notice|warning|error|fatal)
   use_supervisor_api: bool
+  relock_after_ha_outage: bool
 apparmor: true
 image: ghcr.io/nstefanelli/hassio-access-control-{arch}

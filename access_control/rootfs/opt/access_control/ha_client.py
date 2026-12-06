@@ -577,15 +577,23 @@ class HAClient:
         """
         await self._ensure_session()
         ws = await self._session.ws_connect(self._ws_url(), heartbeat=30)
+        # Why the stream ended, for the "connection lost" warning. Periodic
+        # drops with no HA restart are diagnosable only from this: a server
+        # close code (Supervisor proxy / Core closing us) versus a local
+        # heartbeat timeout (no PONG within heartbeat/2 — a silently dead
+        # path) versus a transport error.
+        cause = "stream ended"
         try:
             async with asyncio.timeout(_WS_HANDSHAKE_TIMEOUT):
                 await self._ws_handshake(ws)
             self._ws_connected = True
+            connected_at = asyncio.get_running_loop().time()
             _LOGGER.info("HA WebSocket connected — state_changed subscription active")
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     await self._ws_handle_text(msg.data)
                 elif msg.type == aiohttp.WSMsgType.ERROR:
+                    cause = f"error frame {msg.data!r}"
                     _LOGGER.debug("HA WebSocket error frame: %r", msg.data)
                     break
                 elif msg.type in (
@@ -593,11 +601,20 @@ class HAClient:
                     aiohttp.WSMsgType.CLOSING,
                     aiohttp.WSMsgType.CLOSED,
                 ):
+                    cause = f"{msg.type.name.lower()} frame"
                     _LOGGER.debug("HA WebSocket closed (type=%s)", msg.type)
                     break
         finally:
             if self._ws_connected:
-                _LOGGER.warning("HA WebSocket connection lost")
+                exc_getter = getattr(ws, "exception", None)
+                exc = exc_getter() if callable(exc_getter) else None
+                _LOGGER.warning(
+                    "HA WebSocket connection lost (%s, close_code=%s%s, up %.0fs)",
+                    cause,
+                    getattr(ws, "close_code", None),
+                    f", exception={exc!r}" if exc is not None else "",
+                    asyncio.get_running_loop().time() - connected_at,
+                )
             self._ws_connected = False
             await ws.close()
 
