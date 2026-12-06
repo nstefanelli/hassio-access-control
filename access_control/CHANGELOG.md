@@ -37,6 +37,21 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   recovery, or the periodic sweep) no longer sends a lock command when HA
   already reports the lock `locked`; it still fires when the door is
   unlocked or its state is unreadable.
+- Access log events with an explicit `BLOCKED`/`DENIED` result, and Protect
+  `doorAccess` events with `openSuccess: false`, are no longer evaluated by
+  the grant engine; they are logged at INFO and dropped. Previously an
+  `access.door.unlock` log with a denied result (and any Protect `open_door`
+  regardless of `openSuccess`) could unlock the paired HA lock. Events
+  without a result field are unaffected. The "Access event:" log line now
+  includes the Access `result`.
+- One physical entry is no longer granted twice when the Access log copy
+  arrives more than 3 s after the Protect fast path: a successful grant now
+  suppresses a repeat for the same user and door for 15 s (second HA unlock,
+  extended re-lock deadline, duplicate HA events, second auto-disarm).
+  Denied evaluations keep the 3 s window so a genuine retry is evaluated.
+- Access/admin log retention now prunes about five minutes after startup and
+  then daily; with daily add-on restarts the 24 h first sleep meant the 90-day
+  prune could never run.
 - The periodic topology resync no longer fails every ~2 h when the cached
   UniFi Access session expires: a 401/403 while re-verifying the console
   identity now re-authenticates once (login re-verifies the persisted site

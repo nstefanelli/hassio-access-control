@@ -56,7 +56,7 @@ UniFi credential, not one of this app's `/api/*` monitoring keys.
 - **Administrative actions:** the `admin_log` table; HA SSO actors are recorded
   with an `ha:` prefix.
 
-Access and admin logs are pruned daily to 90 days. Process logs are managed by
+Access and admin logs are pruned to 90 days about five minutes after startup and then daily. Process logs are managed by
 the container/Supervisor logging layer and are not stored in the SQLite audit
 tables.
 

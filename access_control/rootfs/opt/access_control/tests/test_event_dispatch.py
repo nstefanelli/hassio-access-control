@@ -193,6 +193,154 @@ class EventDispatchTests(unittest.TestCase):
 
         self._run_in_lifespan(body)
 
+    @staticmethod
+    def _access_log(result, *, event_id="evt-1", ulp="u-1", loc="door-loc-1"):
+        event = {"type": "access.door.unlock"}
+        if result is not None:
+            event["result"] = result
+        return {
+            "event": "access.logs.add",
+            "data": {
+                "_id": event_id,
+                "_source": {
+                    "actor": {"id": ulp, "display_name": "User"},
+                    "authentication": {"credential_provider": "FACE"},
+                    "door": {"id": loc, "display_name": "Back Door"},
+                    "event": event,
+                },
+            },
+        }
+
+    def test_blocked_access_unlock_never_reaches_grant_engine(self) -> None:
+        async def body(app):
+            app.state.event_topology_ready = True
+            engine = _make_engine_mock()
+            app.state.auth_engine = engine
+            for result in ("BLOCKED", "DENIED", "blocked"):
+                app.state.on_access_event(
+                    self._access_log(result, event_id=f"e-{result}")
+                )
+            app.state.on_access_event({
+                "event": "entry",
+                "data": {"ulp_id": "u-9", "location_id": "door-loc-1",
+                         "result": "BLOCKED"},
+            })
+            await asyncio.sleep(0.2)
+            engine.process_event.assert_not_awaited()
+
+        self._run_in_lifespan(body)
+
+    def test_access_and_missing_result_still_reach_grant_engine(self) -> None:
+        async def body(app):
+            app.state.event_topology_ready = True
+            engine = _make_engine_mock()
+            app.state.auth_engine = engine
+            app.state.on_access_event(self._access_log("ACCESS", ulp="u-1"))
+            app.state.on_access_event(
+                self._access_log(None, event_id="evt-2", ulp="u-2")
+            )
+            await asyncio.sleep(0.2)
+            self.assertEqual(engine.process_event.await_count, 2)
+
+        self._run_in_lifespan(body)
+
+    def test_protect_door_access_open_success_false_is_dropped(self) -> None:
+        async def body(app):
+            app.state.event_topology_ready = True
+            engine = _make_engine_mock()
+            app.state.auth_engine = engine
+            app.state.camera_to_location = {"cam-1": "door-loc-1"}
+            app.state.on_protect_event({
+                "event": "door_access", "camera_id": "cam-1",
+                "ulp_id": "u-1", "open_success": False,
+            })
+            await asyncio.sleep(0.1)
+            engine.process_event.assert_not_awaited()
+            for ulp, flag in (("u-2", True), ("u-3", None)):
+                app.state.on_protect_event({
+                    "event": "door_access", "camera_id": "cam-1",
+                    "ulp_id": ulp, "open_success": flag,
+                })
+            await asyncio.sleep(0.2)
+            self.assertEqual(engine.process_event.await_count, 2)
+
+        self._run_in_lifespan(body)
+
+    def _with_fake_clock(self, app_module):
+        import time as real_time
+
+        clock = {"t": real_time.monotonic()}
+
+        class _Clock:
+            def monotonic(self_inner):
+                return clock["t"]
+
+            def __getattr__(self_inner, name):
+                return getattr(real_time, name)
+
+        return clock, _Clock()
+
+    def test_late_access_log_after_protect_grant_is_not_granted_twice(self) -> None:
+        app_module = self.modules["access_control.main"]
+
+        async def body(app):
+            app.state.event_topology_ready = True
+            engine = _make_engine_mock()
+            app.state.auth_engine = engine
+            app.state.camera_to_location = {"cam-1": "door-loc-1"}
+            clock, fake = self._with_fake_clock(app_module)
+            original = app_module.time
+            app_module.time = fake
+            try:
+                app.state.on_protect_event({
+                    "event": "door_access", "camera_id": "cam-1",
+                    "ulp_id": "u-1", "open_success": True,
+                })
+                await asyncio.sleep(0.1)
+                # Access log for the same entry lands 8 s later.
+                clock["t"] += 8.0
+                app.state.on_access_event(self._access_log("ACCESS"))
+                await asyncio.sleep(0.1)
+                self.assertEqual(engine.process_event.await_count, 1)
+                # A genuinely new entry after the grant window is evaluated.
+                clock["t"] += 20.0
+                app.state.on_access_event(
+                    self._access_log("ACCESS", event_id="evt-later")
+                )
+                await asyncio.sleep(0.1)
+                self.assertEqual(engine.process_event.await_count, 2)
+            finally:
+                app_module.time = original
+
+        self._run_in_lifespan(body)
+
+    def test_denied_evaluation_retry_after_short_window_is_evaluated(self) -> None:
+        app_module = self.modules["access_control.main"]
+
+        async def body(app):
+            app.state.event_topology_ready = True
+            engine = _make_engine_mock()
+            engine.process_event = AsyncMock(return_value={
+                "granted": False, "user_name": "User", "reason": "schedule",
+            })
+            app.state.auth_engine = engine
+            clock, fake = self._with_fake_clock(app_module)
+            original = app_module.time
+            app_module.time = fake
+            try:
+                app.state.on_access_event(self._access_log("ACCESS"))
+                await asyncio.sleep(0.1)
+                clock["t"] += 4.0
+                app.state.on_access_event(
+                    self._access_log("ACCESS", event_id="evt-retry")
+                )
+                await asyncio.sleep(0.1)
+                self.assertEqual(engine.process_event.await_count, 2)
+            finally:
+                app_module.time = original
+
+        self._run_in_lifespan(body)
+
     def test_remote_relock_covers_entry_device_paired_locks(self) -> None:
         """Remote unlock must schedule relocks for locks resolved through
         the auth engine (entry_devices included), not just the bare DB
@@ -561,3 +709,26 @@ class EventDispatchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LogRetentionLoopTests(unittest.TestCase):
+    def test_first_prune_runs_shortly_after_startup_then_daily(self) -> None:
+        main = _reload_access_control_modules()["access_control.main"]
+        db = MagicMock()
+        db.prune_logs = AsyncMock(return_value={"access_log": 1, "admin_log": 0})
+        delays: list[float] = []
+
+        async def fake_sleep(delay):
+            delays.append(delay)
+            if len(delays) > 3:
+                raise asyncio.CancelledError
+
+        async def go():
+            with self.assertRaises(asyncio.CancelledError):
+                await main._log_retention_loop(db, sleep=fake_sleep)
+
+        asyncio.run(go())
+        self.assertLess(delays[0], 3600)
+        self.assertEqual(delays[1:], [86400.0] * 3)
+        self.assertEqual(db.prune_logs.await_count, 3)
+        db.prune_logs.assert_awaited_with(retain_days=90)
