@@ -6,6 +6,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-07
+
 ### Added
 
 - App option `relock_after_ha_outage` (default `false`). Enabling it restores
