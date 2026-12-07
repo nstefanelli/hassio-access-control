@@ -172,6 +172,36 @@ _HA_TRANSITIONAL_STATES = frozenset({"unlocking", "locking"})
 # untrusted_state fail-closed path exactly as before this exemption existed.
 _HA_TRANSITION_GRACE = 30.0
 
+# HA readings that mean "Home Assistant cannot currently tell us the bolt
+# position" rather than "the bolt is in a bad position": a REST read that
+# failed (``None`` — e.g. the Supervisor proxy returning 502 while Core
+# restarts) or an entity that has not been restored yet after an HA restart
+# (``unavailable``/``unknown``). Such a reading still fails the Access side
+# safe (keep_lock), but the HA lock itself is NOT commanded for up to
+# _HA_UNREPORTED_GRACE seconds: a lock service call to an unreachable HA can
+# only fail, and one to a not-yet-restored entity either no-ops or lands on
+# the deadbolt the moment its integration reconnects — physically re-throwing
+# a bolt that was already locked, or overriding a person's deliberate unlock.
+# Past the grace the old behaviour (command HA locked) resumes, so an entity
+# stuck unknown on a reachable HA still fails closed. "jammed" is deliberately
+# excluded: it is a real fault reported by a working integration.
+_HA_UNREPORTED_STATES = frozenset({"unavailable", "unknown"})
+_HA_UNREPORTED_GRACE = 180.0
+
+# Adoptability bounds for an HA-uncertainty-only latch. Adopting HA's
+# reported state after the latch is only defensible while the gap looks like
+# an HA restart/reload, not a failing lock:
+# - an entity HA itself reports unavailable/unknown (or fails to read) while
+#   HA is reachable stops being adoptable as soon as _HA_UNREPORTED_GRACE
+#   expires — a dead battery, Z-Wave/Zigbee/Matter dropout or RF jamming
+#   then falls back to strict locked-wins (HA lock commanded, hub locked);
+# - a whole-HA outage (REST unreachable) is adoptable for at most
+#   _HA_OUTAGE_ADOPT_MAX seconds from the start of the uncertainty, which
+#   covers a Core restart (typically 1-3 min) and a Core/OS update with host
+#   reboot (typically under 10 min). Anything longer is treated as an
+#   incident: HA's first valid reading after it must be "locked" to release.
+_HA_OUTAGE_ADOPT_MAX = 900.0
+
 # While NO lock is opted into hub sync and nothing is held/pending, the poll
 # loop has nothing to do; re-check the lock table for a newly enabled sync on
 # this cadence instead of running the full read every 5s poll. Any tracked
@@ -215,6 +245,7 @@ class HubSyncManager:
         command_lock: Optional[asyncio.Lock] = None,
         relock_manager_getter: Optional[Callable[[], Any]] = None,
         entity_command_locks: dict[str, asyncio.Lock] | None = None,
+        relock_after_ha_outage: bool = False,
     ) -> None:
         # Clients are fetched lazily via getters — same rationale as
         # RelockManager: credential updates from Settings swap the client
@@ -329,6 +360,27 @@ class HubSyncManager:
         # pairing-topology change during the outage re-drives the new hubs.
         self._ha_outage_locked: dict[str, tuple[str, ...]] = {}
         self._ha_outage_logged = False
+        # Entities whose locked-wins latch was entered ONLY because Home
+        # Assistant could not report the lock (REST outage, or the entity was
+        # unavailable/unknown) while Access was readable. When HA returns with
+        # a valid reading the latch is not a conflict to arbitrate: HA's
+        # reported state is adopted (unless ``relock_after_ha_outage``). Any
+        # genuine fail-safe cause (conflict, unreadable Access, lockdown,
+        # shared hub, missing re-lock owner, persistence failure) removes the
+        # entity from this set so the strict locked-wins release applies.
+        self._ha_outage_latched: set[str] = set()
+        # eid → monotonic time its current HA-uncertainty-only latch began.
+        # Bounds adoptability by _HA_OUTAGE_ADOPT_MAX.
+        self._ha_outage_latched_at: dict[str, float] = {}
+        # entity_id → monotonic time HA was first seen reachable but unable to
+        # report this entity (see _HA_UNREPORTED_STATES). Bounds the window in
+        # which the HA lock is not commanded; reset by a valid reading and by
+        # a full REST outage (the window restarts when HA is reachable again).
+        self._ha_unreported_since: dict[str, float] = {}
+        # Legacy strict mode (add-on option ``relock_after_ha_outage``): after
+        # an HA outage, force the HA lock locked before releasing the latch,
+        # even when HA reports a deliberate unlock. Off by default.
+        self._relock_after_ha_outage = bool(relock_after_ha_outage)
         # A remote Access unlock is momentary. While its durable HA relock is
         # live, do not echo HA's temporary unlocked state back as keep_unlock.
         self._access_momentary_until: dict[str, float] = {}
@@ -531,6 +583,9 @@ class HubSyncManager:
           drive, retried each pass on ``_release_backoff`` spacing.
         - ``_fail_safe_reset_eids`` non-empty: a live locked-wins latch is
           re-asserted/released by passes, not by events.
+        - ``_ha_outage_latched`` non-empty: a post-outage adoption of HA's
+          reported state may have been deferred (damping/backoff) and is
+          retried only by a pass.
         - any ``_backoff_until`` deadline in the future: a failed drive is
           retried by the first pass after the deadline (fast cadence is
           engaged while the deadline runs so that pass is at most
@@ -553,6 +608,7 @@ class HubSyncManager:
         if (
             self._pending_release
             or self._fail_safe_reset_eids
+            or self._ha_outage_latched
             or self._access_momentary_until
         ):
             return True
@@ -894,6 +950,7 @@ class HubSyncManager:
             # or interrupted. Never restore a possibly active schedule before
             # first replacing an untrusted keep_unlock with keep_lock.
             self._fail_safe_reset_eids.update(recovered_eids)
+            self._ha_outage_latched.difference_update(recovered_eids)
             await self._process_pending_releases(
                 force=True, enforcing_lockdown=enforcing_lockdown
             )
@@ -1023,6 +1080,9 @@ class HubSyncManager:
         # can occur after initial enforcement; a one-shot marker must never
         # become a bypass. Unreadable state is reasserted fail-closed.
         if lockdown_active:
+            # Lockdown is a genuine incident: nothing latched before or during
+            # it may later be released by adopting an HA unlock.
+            self._ha_outage_latched.clear()
             applied_count = 0
             for lock in synced:
                 eid = lock["entity_id"]
@@ -1114,10 +1174,16 @@ class HubSyncManager:
             bidirectional_fail_safe = self._supports_bidirectional_access(
                 access_for_fail_safe
             )
+            # The HA-reachable-but-unreported grace restarts once HA returns.
+            self._ha_unreported_since.clear()
             for lock in synced:
                 eid = lock["entity_id"]
                 if bidirectional_fail_safe:
-                    self._fail_safe_reset_eids.add(eid)
+                    # Only HA's availability is uncertain here. Remember that
+                    # (unless a genuine incident already owns the latch) so
+                    # recovery adopts HA's reported state instead of treating
+                    # a person's deliberate unlock as a conflict to lock.
+                    self._latch_for_ha_uncertainty(eid)
                     hubs = resolved_by_eid.get(eid)
                     if hubs is None:
                         continue
@@ -1603,6 +1669,7 @@ class HubSyncManager:
             ownership_recorded = True
             for eid in hub_owners:
                 self._fail_safe_reset_eids.add(eid)
+                self._ha_outage_latched.discard(eid)
                 try:
                     await self._record_hub_state(
                         eid,
@@ -1983,9 +2050,11 @@ class HubSyncManager:
         valid_access = access_state in {"locked", "unlocked"}
         now = time.monotonic()
 
-        if (
-            ha_state in _HA_TRANSITIONAL_STATES
-            and eid not in self._fail_safe_reset_eids
+        if ha_state in _HA_TRANSITIONAL_STATES and (
+            eid not in self._fail_safe_reset_eids
+            # A latch held only for HA uncertainty is not an incident: a bolt
+            # mid-throw right after HA returns still gets the grace window.
+            or eid in self._ha_outage_latched
         ):
             # The bolt is mid-throw, not untrusted. An entity already inside
             # an active fail-safe incident is deliberately excluded above —
@@ -2069,9 +2138,66 @@ class HubSyncManager:
         previous_rule = self._last_access_rule.get(eid)
         fresh = previous_ha is None or previous_access is None
 
-        if not valid_ha or not valid_access:
+        # An entity latched only because HA could not report it stays latched
+        # on every pass until the outage is resolved; the adoption below may
+        # lift it for this pass only, and a failed adoption retries next pass.
+        if eid in self._ha_outage_latched:
+            self._fail_safe_reset_eids.add(eid)
+        ha_unreported = ha_state is None or ha_state in _HA_UNREPORTED_STATES
+        if ha_unreported:
+            unreported_since = self._ha_unreported_since.setdefault(eid, now)
+            defer_ha_command = now - unreported_since < _HA_UNREPORTED_GRACE
+        else:
+            self._ha_unreported_since.pop(eid, None)
+            defer_ha_command = False
+        if eid in self._ha_outage_latched and (
+            # An entity HA reports unavailable past the grace is a failing
+            # lock, not a restart: strict locked-wins from here on.
+            (ha_unreported and not defer_ha_command)
+            or now - self._ha_outage_latched_at.get(eid, now)
+            > _HA_OUTAGE_ADOPT_MAX
+        ):
+            _LOGGER.warning(
+                "Hub sync: Home Assistant could not report %s for too long — "
+                "no longer adopting its state; the pair stays locked-wins "
+                "until HA reports locked",
+                lock.get("name", eid),
+            )
+            self._ha_outage_latched.discard(eid)
+        # HA is back and reports a deliberate unlock (thumb-turn, keypad, app)
+        # for a pair latched solely by HA's unavailability. That reading is
+        # trustworthy again; the outage keep_lock we wrote is our own
+        # placeholder, not Access-side intent. Adopt HA's state exactly like a
+        # live HA-origin change instead of re-locking the person's door. A
+        # recovery reading of "locked" needs no adoption: the latch path below
+        # sends no HA command and only replaces our keep_lock with lock_now.
+        adopt_ha_after_outage = bool(
+            eid in self._ha_outage_latched
+            and not self._relock_after_ha_outage
+            and valid_ha
+            and valid_access
+            and ha_state == "unlocked"
+        )
+
+        if adopt_ha_after_outage:
+            desired = "unlocked"
+            source = "ha_outage_recovery"
+            fail_safe = False
+            self._fail_safe_reset_eids.discard(eid)
+            _LOGGER.info(
+                "Hub sync: Home Assistant is back and reports %s unlocked — "
+                "adopting it (no re-lock) and mirroring the paired hub(s)",
+                lock.get("name", eid),
+            )
+        elif not valid_ha or not valid_access:
             desired = "locked"
-            source = "untrusted_state"
+            # HA unable to report (outage / entity not restored) while Access
+            # is readable is HA uncertainty, not a conflict.
+            source = (
+                "ha_unreported"
+                if ha_unreported and valid_access and defer_ha_command
+                else "untrusted_state"
+            )
             fail_safe = True
         elif ha_state == access_state:
             desired = ha_state
@@ -2152,15 +2278,20 @@ class HubSyncManager:
         if fail_safe:
             # Do not reinterpret the first good read after an outage/malformed
             # sample as a fresh Access-origin request to open. The incident is
-            # unresolved until both sides have actually confirmed locked.
-            self._fail_safe_reset_eids.add(eid)
+            # unresolved until both sides have actually confirmed locked (or,
+            # for an HA-uncertainty-only latch, HA reports a valid state).
+            if source == "ha_unreported":
+                self._latch_for_ha_uncertainty(eid)
+            else:
+                self._ha_outage_latched.discard(eid)
+                self._fail_safe_reset_eids.add(eid)
         if eid in self._fail_safe_reset_eids:
             desired = "locked"
             fail_safe = True
 
         if (
             desired == "unlocked"
-            and source == "ha"
+            and source in ("ha", "ha_outage_recovery")
             and not await self._ensure_ha_origin_relock(lock, now)
         ):
             # The opt-in timer is part of the safety contract for a genuine
@@ -2168,6 +2299,7 @@ class HubSyncManager:
             # durable owner cannot be established, and converge both sides
             # closed through the normal locked-wins retry/latch path.
             self._fail_safe_reset_eids.add(eid)
+            self._ha_outage_latched.discard(eid)
             # This is the first and only chance to compensate the external HA
             # unlock before any durable timer exists. Do not let an older Access
             # hard-rejection delay the immediate HA-side close.
@@ -2230,7 +2362,20 @@ class HubSyncManager:
         self._last_drive_hard.pop(eid, None)
 
         changed = False
-        if ha_state != desired:
+        ha_command_deferred = False
+        if ha_state != desired and defer_ha_command:
+            # HA cannot report this lock right now (see _HA_UNREPORTED_STATES).
+            # Fail the Access side safe below, but do not command the HA lock:
+            # the call can only fail or land blind on a bolt whose position is
+            # unknown. Nothing is persisted as converged on this pass.
+            ha_command_deferred = True
+            _LOGGER.debug(
+                "Hub sync: %s reports %r — HA lock command deferred; "
+                "failing the Access side safe only",
+                eid,
+                ha_state,
+            )
+        elif ha_state != desired:
             if not await self._drive_ha_state(
                 lock, desired, fail_safe=fail_safe or desired == "locked"
             ):
@@ -2282,7 +2427,8 @@ class HubSyncManager:
                 fail_safe=fail_safe and not release_fail_safe_override,
                 unsafe_expected_access=(
                     access_rule
-                    if source == "ha" and desired == "unlocked"
+                    if source in ("ha", "ha_outage_recovery")
+                    and desired == "unlocked"
                     else None
                 ),
             )
@@ -2350,6 +2496,11 @@ class HubSyncManager:
             access_rule = f"command:{desired}"
             changed = True
 
+        if ha_command_deferred:
+            # HA side unconfirmed: keep the latch and the previous confirmed
+            # baselines; a later pass with a valid HA reading resolves it.
+            return 1 if changed else 0
+
         try:
             await self._persist_convergence(
                 eid=eid,
@@ -2369,6 +2520,7 @@ class HubSyncManager:
                 # it with lock_now — without it the keep_lock would suppress
                 # every future Access schedule until restart.
                 self._fail_safe_reset_eids.add(eid)
+                self._ha_outage_latched.discard(eid)
                 await self._drive_ha_state(lock, "locked", fail_safe=True)
                 await self._apply_state(
                     lock, "locked", hubs=hubs, fail_safe=True
@@ -3275,6 +3427,7 @@ class HubSyncManager:
             or self._lockdown_reset
             or self._lockdown_unresolved
             or self._ha_outage_locked
+            or self._ha_outage_latched
         )
 
     def _drop_tracking(self, eid: str) -> None:
@@ -3295,6 +3448,9 @@ class HubSyncManager:
         self._last_converged.pop(eid, None)
         self._last_persisted_convergence.pop(eid, None)
         self._ha_outage_locked.pop(eid, None)
+        self._ha_outage_latched.discard(eid)
+        self._ha_outage_latched_at.pop(eid, None)
+        self._ha_unreported_since.pop(eid, None)
         self._access_momentary_until.pop(eid, None)
         self._app_initiated_until.pop(eid, None)
         self._ha_transition_started.pop(eid, None)
@@ -3321,9 +3477,24 @@ class HubSyncManager:
         it on an unlocked convergence is a harmless no-op.
         """
         self._fail_safe_reset_eids.discard(eid)
+        self._ha_outage_latched.discard(eid)
         self._backoff_until.pop(eid, None)
         self._failure_notified.discard(eid)
         self._clear_incident_signatures(eid)
+
+    def _latch_for_ha_uncertainty(self, eid: str) -> None:
+        """Engage the locked-wins latch because HA cannot report ``eid``.
+
+        The entity is remembered as outage-only latched unless the latch is
+        already held for a genuine incident, which must keep its strict
+        release (HA locked + relay locked).
+        """
+        if eid not in self._fail_safe_reset_eids:
+            self._ha_outage_latched.add(eid)
+            self._ha_outage_latched_at[eid] = time.monotonic()
+        elif eid in self._ha_outage_latched:
+            self._ha_outage_latched_at.setdefault(eid, time.monotonic())
+        self._fail_safe_reset_eids.add(eid)
 
     @staticmethod
     def _hard_rejection_signature(exc: BaseException) -> str | None:

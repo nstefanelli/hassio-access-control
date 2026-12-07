@@ -409,7 +409,9 @@ class ProtectClient:
                 action = metadata.get("action", "")
                 if action == "open_door" and ulp_id:
                     display_name = f"{metadata.get('firstName', '')} {metadata.get('lastName', '')}".strip()
-                    open_success = metadata.get("openSuccess", False)
+                    # Keep a missing flag distinguishable (None) from an
+                    # explicit denial (False): main drops only explicit False.
+                    open_success = metadata.get("openSuccess")
                     _LOGGER.info("Door access: %s at %s (camera %s, openSuccess=%s)", display_name, metadata.get("doorName", ""), camera_id, open_success)
                     callback_msg = {
                         "event": "door_access",

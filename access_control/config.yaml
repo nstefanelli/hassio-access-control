@@ -1,6 +1,6 @@
 ---
 name: Access Control
-version: "1.8.0"
+version: "1.8.1"
 slug: access_control
 description: >-
   Unified access control bridging UniFi Access + Protect with Home Assistant
@@ -34,8 +34,10 @@ panel_admin: true
 options:
   log_level: info
   use_supervisor_api: true
+  relock_after_ha_outage: false
 schema:
   log_level: list(trace|debug|info|notice|warning|error|fatal)
   use_supervisor_api: bool
+  relock_after_ha_outage: bool
 apparmor: true
 image: ghcr.io/nstefanelli/hassio-access-control-{arch}

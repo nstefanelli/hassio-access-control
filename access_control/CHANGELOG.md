@@ -4,6 +4,75 @@ All notable changes to this app are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.8.1] - 2026-12-07
+
+### Added
+
+- App option `relock_after_ha_outage` (default `false`). Enabling it restores
+  the previous strict behaviour of locking bidirectionally synced HA locks
+  once Home Assistant returns from a restart or outage.
+
+### Changed
+
+- The "HA WebSocket connection lost" warning now names why the stream ended
+  (close/error frame, close code, aiohttp exception, connection age) so
+  periodic drops with no HA restart can be attributed to the Supervisor
+  proxy, Core, or a heartbeat timeout.
+
+### Fixed
+
+- A Home Assistant restart no longer changes a synced HA lock's physical
+  state. Previously the HA-outage fail-safe latched the pair locked-wins, so
+  on recovery the app locked an HA lock a person had deliberately unlocked,
+  and while HA was unreachable or its lock entity was still `unavailable`
+  every 5 s poll sent `lock.lock` calls that could only fail (HTTP 502) or
+  land blind on the deadbolt as the integration reconnected — re-throwing an
+  already-locked bolt. HA unavailability now fails only the Access side safe
+  (`keep_lock`), defers HA lock commands for up to 180 s, and adopts HA's
+  reported state on recovery: `locked` gets no HA command, `unlocked` is
+  mirrored to the hub like any HA-origin change. Adoption is bounded: an
+  entity HA reports `unavailable`/`unknown` for longer than the 180 s grace
+  (dead battery, mesh dropout, jamming) and any whole-HA outage longer than
+  15 minutes fall back to strict locked-wins, so a lock that returns
+  `unlocked` after a long dropout is re-locked and its hub is never opened.
+  Genuine conflicts, an unreadable Access side, and lockdown keep failing
+  closed.
+- An overdue durable re-lock recovered after an HA outage (startup, HA
+  recovery, or the periodic sweep) no longer sends a lock command when HA
+  already reports the lock `locked`; it still fires when the door is
+  unlocked or its state is unreadable.
+- Access events (log and legacy `entry`/`remote_unlock` paths) whose
+  `result` is present and is not `ACCESS` (e.g. `BLOCKED`, `DENIED`), and
+  Protect `doorAccess` events with `openSuccess: false`, are no longer
+  evaluated by the grant engine; they are logged at INFO and dropped.
+  Previously an `access.door.unlock` log with a denied result (and any
+  Protect `open_door` regardless of `openSuccess`) could unlock the paired HA
+  lock. Events without a result field are unaffected. The "Access event:"
+  log line now includes the Access `result`.
+- One physical entry is no longer granted twice when the Access log copy
+  arrives more than 3 s after the Protect fast path: a successful grant now
+  suppresses a repeat for the same user and door for 15 s (second HA unlock,
+  extended re-lock deadline, duplicate HA events, second auto-disarm), and a
+  copy arriving while the first evaluation is still running (HA command
+  confirmation can take seconds) is suppressed too. Denied or failed
+  evaluations keep the 3 s window so a genuine retry is evaluated.
+- Access/admin log retention now prunes about five minutes after startup and
+  then daily; with daily add-on restarts the 24 h first sleep meant the 90-day
+  prune could never run.
+- The periodic topology resync no longer fails every ~2 h when the cached
+  UniFi Access session expires: a 401/403 while re-verifying the console
+  identity now re-authenticates once (login re-verifies the persisted site
+  identity before publishing the session) instead of raising
+  "Authentication failed while verifying Access identity".
+
+### Security
+
+- Runtime `aiohttp` 3.14.3 → 3.14.4 (PYSEC-2026-4397, PYSEC-2026-4399) and
+  development `httpx2` 2.7.0 → 2.12.0 (PYSEC-2026-3846; pulls the fixed
+  `httpcore2` for PYSEC-2026-3844), so `pip-audit --strict` passes again.
+
 ## [1.8.0] - 2026-08-04
 
 ### Added

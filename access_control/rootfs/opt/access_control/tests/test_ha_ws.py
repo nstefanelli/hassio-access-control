@@ -739,3 +739,27 @@ class TestLifecycle(_WSTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWsDisconnectDiagnostics(_WSTestCase):
+    """F3: periodic unexplained drops must log why the stream ended."""
+
+    async def test_connection_lost_warning_names_close_code(self) -> None:
+        class ServerClosingWS(FakeHAWebSocket):
+            close_code = 1001
+
+            def exception(self):
+                return None
+
+        ws = ServerClosingWS(keep_open=True)
+        session = FakeSession(lambda: ws)
+        client = HAClient("http://ha.local", "tok")
+        client._session = session
+        with self.assertLogs(_MODULE, level="WARNING") as logs:
+            task = asyncio.create_task(client._ws_connect())
+            await _wait_for(lambda: client.ws_connected)
+            ws._queue.put_nowait(_WSMessage(aiohttp.WSMsgType.CLOSE, 1001))
+            await task
+        joined = "\n".join(logs.output)
+        self.assertIn("connection lost (close frame, close_code=1001", joined)
+        self.assertFalse(client.ws_connected)

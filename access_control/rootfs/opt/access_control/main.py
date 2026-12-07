@@ -161,6 +161,56 @@ async def _persist_resolved_secret_key_metadata(
 # HA push wiring helpers
 # ---------------------------------------------------------------------------
 
+# Repeat-grant suppression window for one user+location (see _is_duplicate).
+_GRANT_DEDUP_WINDOW = 15.0
+
+# Upper bound on how long an in-flight evaluation suppresses a cross-path
+# copy of the same entry (a stuck task must not block a user indefinitely).
+_GRANT_INFLIGHT_MAX = 60.0
+
+# Log retention cadence: first prune soon after startup, then daily.
+_LOG_RETENTION_INITIAL_DELAY = 300.0
+_LOG_RETENTION_INTERVAL = 86400.0
+_LOG_RETENTION_DAYS = 90
+
+
+def _is_non_access_result(result: object) -> bool:
+    """True when Access reported a result other than ``ACCESS``.
+
+    Allow-list, not deny-list: any present result that is not ``ACCESS``
+    (BLOCKED, DENIED, or a value a newer firmware invents) keeps the event out
+    of the grant engine. A missing/empty result (legacy payloads) still flows.
+    """
+    if result is None:
+        return False
+    if isinstance(result, str):
+        normalized = result.strip().upper()
+        return bool(normalized) and normalized != "ACCESS"
+    return True
+
+
+async def _log_retention_loop(db, *, sleep=asyncio.sleep) -> None:
+    """Prune old log rows shortly after startup and then every 24 h."""
+    delay = _LOG_RETENTION_INITIAL_DELAY
+    while True:
+        await sleep(delay)
+        delay = _LOG_RETENTION_INTERVAL
+        try:
+            counts = await db.prune_logs(retain_days=_LOG_RETENTION_DAYS)
+            if counts["access_log"] or counts["admin_log"]:
+                logger.info(
+                    "Log prune: deleted %d access_log + %d admin_log rows",
+                    counts["access_log"], counts["admin_log"],
+                )
+        except Exception:
+            logger.exception("Log retention prune failed")
+
+
+def _env_flag(name: str) -> bool:
+    """Parse a boolean add-on option exported by run.sh (default False)."""
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _hub_sync_poll_interval(ha_client, manager=None) -> float:
     """Choose the hub-sync loop's sleep for the next iteration.
 
@@ -348,6 +398,30 @@ async def _lifespan_inner(app: FastAPI):
 
     # Track recently processed events to deduplicate between Protect fast-path and Access WS
     _recent_events: dict[str, float] = {}
+    # ``ulp_id:location_id`` → monotonic time of a GRANTED evaluation. The
+    # Protect fast path (metadata.uniqueId + camera→door map) and the Access
+    # log path (actor.id + door.id) produce the same key for one physical
+    # entry, but the Access log can land well after the 3 s window; a second
+    # grant would re-unlock HA, push the relock deadline out, duplicate HA
+    # events and auto-disarm again. Failed attempts keep the short window so
+    # a genuine retry is not suppressed.
+    _recent_grants: dict[str, float] = {}
+
+    # ``ulp_id:location_id`` → monotonic dispatch time of an evaluation that
+    # has not returned yet. process_event can take seconds (HA command +
+    # confirmation), so the 15 s grant marker alone left a gap in which a
+    # cross-path copy arriving after the 3 s window was evaluated again.
+    _inflight_grants: dict[str, float] = {}
+
+    def _begin_evaluation(ulp_id: str, location_id: str) -> None:
+        _inflight_grants[f"{ulp_id}:{location_id}"] = time.monotonic()
+
+    def _record_grant(ulp_id: str, location_id: str, result: object) -> None:
+        """Finish an evaluation: drop the in-flight marker, keep a grant."""
+        key = f"{ulp_id}:{location_id}"
+        _inflight_grants.pop(key, None)
+        if isinstance(result, dict) and result.get("granted"):
+            _recent_grants[key] = time.monotonic()
 
     def _is_duplicate(ulp_id: str, location_id: str, event_id: str = "") -> bool:
         """
@@ -369,8 +443,31 @@ async def _lifespan_inner(app: FastAPI):
             if now - _recent_events[k] > dedup_window:
                 del _recent_events[k]
 
+        for k in list(_recent_grants):
+            if now - _recent_grants[k] > _GRANT_DEDUP_WINDOW:
+                del _recent_grants[k]
+        for k in list(_inflight_grants):
+            if now - _inflight_grants[k] > _GRANT_INFLIGHT_MAX:
+                del _inflight_grants[k]
+
         key_loc = f"{ulp_id}:{location_id}"
         if key_loc in _recent_events:
+            return True
+        if key_loc in _inflight_grants:
+            logger.info(
+                "Suppressing repeat entry for %s at %s: evaluation of the "
+                "first copy still in progress",
+                ulp_id,
+                location_id,
+            )
+            return True
+        if key_loc in _recent_grants:
+            logger.info(
+                "Suppressing repeat entry for %s at %s: already granted %.1fs ago",
+                ulp_id,
+                location_id,
+                now - _recent_grants[key_loc],
+            )
             return True
         if event_id and event_id in _recent_events:
             return True
@@ -622,7 +719,20 @@ async def _lifespan_inner(app: FastAPI):
                 _queue_access_state_reconcile(location_id, evt_type)
                 return
             result = data.get("result", "") or evt.get("result", "")
-            if "unlock" not in evt_type and result != "ACCESS":
+            if _is_non_access_result(result):
+                # Denied/blocked attempts must never enter the grant engine
+                # (END-TO-END-REVIEW-2026-07-18). Any present result other
+                # than ACCESS is rejected; payloads without one still flow.
+                logger.info(
+                    "Access event ignored: %s at %s not granted by Access "
+                    "(result=%s)",
+                    meta.get("actor", {}).get("display_name")
+                    or meta.get("actor", {}).get("id", ""),
+                    door.get("display_name") or door.get("id", ""),
+                    result,
+                )
+                return
+            if "unlock" not in evt_type and str(result).strip().upper() != "ACCESS":
                 return
 
             actor = meta.get("actor", {})
@@ -646,12 +756,23 @@ async def _lifespan_inner(app: FastAPI):
 
             display_name = actor.get("display_name", ulp_id)
             logger.info(
-                "Access event: %s for %s at %s (method=%s)",
-                data.get("message", evt_type), display_name, door.get("display_name", location_id), method,
+                "Access event: %s for %s at %s (method=%s, result=%s)",
+                data.get("message", evt_type), display_name,
+                door.get("display_name", location_id), method,
+                result or "-",
             )
 
         elif "remote_unlock" in event_type or "entry" in event_type:
             data = message.get("data", {})
+            if not isinstance(data, dict):
+                return
+            if _is_non_access_result(data.get("result")):
+                logger.info(
+                    "Access %s event ignored: not granted by Access (result=%s)",
+                    event_type,
+                    data.get("result"),
+                )
+                return
             ulp_id = data.get("ulp_id") or data.get("user_id") or ""
             location_id = data.get("location_id") or data.get("door_id") or ""
             if "remote_unlock" in event_type:
@@ -910,9 +1031,15 @@ async def _lifespan_inner(app: FastAPI):
             return
 
         async def _gated():
-            async with _event_semaphore:
-                return await auth_engine.process_event(ulp_id=ulp_id, location_id=location_id, method=method)
+            result = None
+            try:
+                async with _event_semaphore:
+                    result = await auth_engine.process_event(ulp_id=ulp_id, location_id=location_id, method=method)
+                    return result
+            finally:
+                _record_grant(ulp_id, location_id, result)
 
+        _begin_evaluation(ulp_id, location_id)
         task = asyncio.create_task(_gated(), name=f"process-event-{ulp_id}")
         _track_event_task(task)
 
@@ -944,6 +1071,16 @@ async def _lifespan_inner(app: FastAPI):
             ulp_id = message.get("ulp_id", "")
             if not ulp_id:
                 return
+            if message.get("open_success") is False:
+                # The reader refused the entry (openSuccess=false). Denied
+                # attempts must never enter the grant engine.
+                logger.info(
+                    "Protect doorAccess ignored: %s at %s was not opened by "
+                    "Access (openSuccess=false)",
+                    message.get("display_name") or ulp_id,
+                    message.get("door_name", ""),
+                )
+                return
             location_id = app.state.camera_to_location.get(camera_id, "")
             if not location_id:
                 logger.warning("doorAccess from unknown camera %s — no location mapping", camera_id)
@@ -953,9 +1090,15 @@ async def _lifespan_inner(app: FastAPI):
             logger.info("Fast-path doorAccess: %s at %s", message.get("display_name", ulp_id), message.get("door_name", ""))
 
             async def _gated_protect():
-                async with _event_semaphore:
-                    return await auth_engine.process_event(ulp_id=ulp_id, location_id=location_id, method="access_device")
+                result = None
+                try:
+                    async with _event_semaphore:
+                        result = await auth_engine.process_event(ulp_id=ulp_id, location_id=location_id, method="access_device")
+                        return result
+                finally:
+                    _record_grant(ulp_id, location_id, result)
 
+            _begin_evaluation(ulp_id, location_id)
             task = asyncio.create_task(_gated_protect(), name=f"door-access-{ulp_id}")
             _track_event_task(task)
             return
@@ -994,9 +1137,17 @@ async def _lifespan_inner(app: FastAPI):
                 return
 
             async def _gated_protect_cred():
-                async with _event_semaphore:
-                    return await _handle_protect_access(auth_engine, camera_id, ulp_id, event)
+                result = None
+                try:
+                    async with _event_semaphore:
+                        result = await _handle_protect_access(
+                            auth_engine, camera_id, ulp_id, event
+                        )
+                        return result
+                finally:
+                    _record_grant(ulp_id, dedup_location, result)
 
+            _begin_evaluation(ulp_id, dedup_location)
             task = asyncio.create_task(
                 _gated_protect_cred(),
                 name=f"protect-{event}-{camera_id}",
@@ -1251,6 +1402,12 @@ async def _lifespan_inner(app: FastAPI):
             # RelockManager (constructed just above) when an external HA unlock
             # is observed on a synced lock.
             relock_manager_getter=lambda: app.state.relock_manager,
+            # Add-on option relock_after_ha_outage (default false): restore
+            # the 1.8.0-and-earlier behaviour of forcing synced HA locks locked when
+            # Home Assistant returns from an outage/restart.
+            relock_after_ha_outage=_env_flag(
+                "ACCESS_CONTROL_RELOCK_AFTER_HA_OUTAGE"
+            ),
         )
 
         async def _enforce_hub_lockdown() -> None:
@@ -1853,22 +2010,14 @@ async def _lifespan_inner(app: FastAPI):
             name="topology-resync",
         ))
 
-        # Daily log retention — keep 90 days of access_log and admin_log
-        async def _log_retention_loop():
-            while True:
-                await asyncio.sleep(86400)  # 24h
-                try:
-                    counts = await db.prune_logs(retain_days=90)
-                    if counts["access_log"] or counts["admin_log"]:
-                        logger.info(
-                            "Log prune: deleted %d access_log + %d admin_log rows",
-                            counts["access_log"], counts["admin_log"],
-                        )
-                except Exception:
-                    logger.exception("Log retention prune failed")
+        # Log retention — keep 90 days of access_log and admin_log. The first
+        # prune runs shortly after startup: the add-on commonly restarts more
+        # than once a day, so a 24 h first sleep meant it never ran.
+        async def _log_retention():
+            await _log_retention_loop(db)
 
         resilience_tasks.append(asyncio.create_task(
-            _supervised(_log_retention_loop, name="log-retention"),
+            _supervised(_log_retention, name="log-retention"),
             name="log-retention",
         ))
 
@@ -2134,7 +2283,7 @@ async def _handle_doorbell_ring(db, ha_client, camera_id: str) -> None:
             logger.exception("Failed to fire doorbell ring HA event")
 
 
-async def _handle_protect_access(auth_engine, camera_id: str, ulp_id: str, method: str) -> None:
+async def _handle_protect_access(auth_engine, camera_id: str, ulp_id: str, method: str) -> dict:
     """Handle NFC/fingerprint access event from a Protect doorbell.
 
     Finds locks linked to this camera via entry_devices, then runs them
@@ -2153,6 +2302,7 @@ async def _handle_protect_access(auth_engine, camera_id: str, ulp_id: str, metho
     else:
         logger.info("Protect %s access DENIED for %s: %s",
                      method, user_name, result.get("reason"))
+    return result
 
 
 # ---------------------------------------------------------------------------

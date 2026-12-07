@@ -107,6 +107,15 @@ class AccessClientError(Exception):
         self.status = status
 
 
+class AccessIdentityAuthExpiredError(AccessClientError):
+    """The cached session was rejected (401/403) while verifying identity.
+
+    Distinct from a site-identity mismatch: the credentials may simply need a
+    fresh login (the UNVR session cookie expired), which itself re-verifies
+    the site binding before publishing the new session.
+    """
+
+
 class AccessCommandOutcomeUnknownError(AccessClientError):
     """A mutating transport may have reached Access before failing locally."""
 
@@ -484,7 +493,7 @@ class AccessClient:
                     timeout=_HTTP_TIMEOUT,
                 ) as response:
                     if response.status in (401, 403):
-                        raise AccessClientError(
+                        raise AccessIdentityAuthExpiredError(
                             "Authentication failed while verifying Access identity"
                         )
                     if response.status >= 400:
@@ -939,7 +948,19 @@ class AccessClient:
         if not self.connected:
             await self.login()
         else:
-            await self._reverify_authenticated_identity()
+            try:
+                await self._reverify_authenticated_identity()
+            except AccessIdentityAuthExpiredError:
+                # The cached UNVR session expired between uses (observed every
+                # ~2 h). _reverify already cleared it; one fresh login is the
+                # same path a REST 401 takes and re-verifies the persisted
+                # site identity before publishing, so the binding check is
+                # unchanged. A second auth failure propagates.
+                logger.info(
+                    "Access session expired during identity verification; "
+                    "re-authenticating"
+                )
+                await self.login()
         if self._console_identity is None:
             raise AccessClientError(
                 "UniFi Access did not expose a stable site identity"

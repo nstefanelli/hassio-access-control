@@ -1790,6 +1790,273 @@ class TestFailedDriveKeepsOriginBaselines(unittest.TestCase):
         _run(go())
 
 
+class TestHaRestartAdoptsHaState(unittest.TestCase):
+    """An HA restart/outage must not change the physical HA lock.
+
+    Live regression (2026-12-05): a deliberately unlocked back door was
+    re-locked by the add-on on every HA restart, and an already-locked one
+    was re-thrown. While HA cannot report the lock, only the Access side is
+    failed safe; once HA reports a valid state again it is adopted.
+    """
+
+    def _fixture(self, *, relock_after_ha_outage=False, lock_row=None):
+        ha_states = {"lock.front": "locked"}
+        access_rules = {"dev-hub-1": {"type": "reset"}}
+        access_states = {"dev-hub-1": "locked"}
+        db = _make_db(
+            [lock_row or HA_LOCK, HUB], location_map={"loc-1": [HUB]}
+        )
+        ha = _make_bidirectional_ha(ha_states)
+        access = _make_bidirectional_access(access_rules, access_states)
+        mgr = HubSyncManager(
+            db=db,
+            ha_client_getter=lambda: ha,
+            access_client_getter=lambda: access,
+            relock_after_ha_outage=relock_after_ha_outage,
+        )
+        return mgr, ha, access, ha_states, access_rules
+
+    async def _restart_ha(self, mgr, ha, ha_states, final_state):
+        """Drive the observed HA-restart sequence through the manager."""
+        # Proxy 502 window before the REST health probe notices: reads fail.
+        ha_states["lock.front"] = None
+        _clear_damping(mgr)
+        await mgr.poll_once()
+        await mgr.poll_once()
+        # Health probe flips REST down: the outage branch.
+        ha.connected = False
+        for _ in range(3):
+            await mgr.poll_once()
+        # HA back, lock integration not restored yet.
+        ha.connected = True
+        ha_states["lock.front"] = "unavailable"
+        await mgr.poll_once()
+        await mgr.poll_once()
+        # Entity restored with its real state.
+        ha_states["lock.front"] = final_state
+        _clear_damping(mgr)
+        await mgr.poll_once()
+        _clear_damping(mgr)
+        await mgr.poll_once()
+
+    def test_unlocked_before_restart_stays_unlocked(self) -> None:
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture()
+            await mgr.poll_once()  # confirmed locked baseline
+            ha_states["lock.front"] = "unlocked"  # person unlocks the door
+            _clear_damping(mgr)
+            await mgr.poll_once()
+            self.assertEqual(rules["dev-hub-1"]["type"], "keep_unlock")
+
+            await self._restart_ha(mgr, ha, ha_states, "unlocked")
+
+            ha.lock.assert_not_awaited()
+            self.assertEqual(ha_states["lock.front"], "unlocked")
+            # The outage did fail the Access side safe...
+            access.hold_locked.assert_awaited()
+            # ...and the hub ends consistent with the adopted HA state.
+            self.assertEqual(rules["dev-hub-1"]["type"], "keep_unlock")
+            self.assertEqual(mgr.fail_safe_pending, ())
+            self.assertEqual(mgr._ha_outage_latched, set())
+            self.assertEqual(mgr._last_converged["lock.front"], "unlocked")
+        _run(go())
+
+    def test_locked_before_restart_gets_no_lock_command(self) -> None:
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture()
+            await mgr.poll_once()  # confirmed locked baseline
+
+            await self._restart_ha(mgr, ha, ha_states, "locked")
+
+            ha.lock.assert_not_awaited()
+            ha.unlock.assert_not_awaited()
+            # The outage keep_lock is released (lock_now) so schedules stay
+            # eligible; no persistent override is left behind.
+            self.assertNotEqual(rules["dev-hub-1"]["type"], "keep_lock")
+            self.assertEqual(mgr._held_locked.get("lock.front", []), [])
+            self.assertEqual(mgr.fail_safe_pending, ())
+            self.assertEqual(mgr._ha_outage_latched, set())
+        _run(go())
+
+    def test_failed_state_reads_do_not_hammer_ha_with_lock_calls(self) -> None:
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture()
+            await mgr.poll_once()
+            ha_states["lock.front"] = None  # 502 from the Supervisor proxy
+            for _ in range(5):
+                await mgr.poll_once()
+            ha.lock.assert_not_awaited()
+            self.assertIn("lock.front", mgr.fail_safe_pending)
+            self.assertTrue(mgr.has_pending_work())
+        _run(go())
+
+    def test_stuck_unknown_entity_still_fails_closed_after_grace(self) -> None:
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture()
+            clock = {"t": 1000.0}
+            with patch.object(
+                hs_module, "time", _MonotonicShim(lambda: clock["t"])
+            ):
+                await mgr.poll_once()
+                ha_states["lock.front"] = "unknown"
+                await mgr.poll_once()
+                ha.lock.assert_not_awaited()
+                clock["t"] += hs_module._HA_UNREPORTED_GRACE + 1
+                await mgr.poll_once()
+                ha.lock.assert_awaited_with("lock.front")
+        _run(go())
+
+    def test_genuine_incident_latch_is_not_released_by_adoption(self) -> None:
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture()
+            await mgr.poll_once()
+            ha_states["lock.front"] = "unlocked"
+            _clear_damping(mgr)
+            await mgr.poll_once()
+            # A genuine incident (e.g. conflict) already owns the latch.
+            mgr._fail_safe_reset_eids.add("lock.front")
+
+            await self._restart_ha(mgr, ha, ha_states, "unlocked")
+
+            ha.lock.assert_awaited_with("lock.front")
+            self.assertEqual(ha_states["lock.front"], "locked")
+        _run(go())
+
+    def test_strict_option_relocks_after_outage(self) -> None:
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture(
+                relock_after_ha_outage=True
+            )
+            await mgr.poll_once()
+            ha_states["lock.front"] = "unlocked"
+            _clear_damping(mgr)
+            await mgr.poll_once()
+
+            await self._restart_ha(mgr, ha, ha_states, "unlocked")
+
+            # Legacy locked-wins: HA locked once, on the valid reading only.
+            ha.lock.assert_awaited_once_with("lock.front")
+            self.assertEqual(ha_states["lock.front"], "locked")
+            self.assertEqual(mgr.fail_safe_pending, ())
+        _run(go())
+
+    def test_entity_unavailable_past_grace_then_unlocked_stays_fail_closed(
+        self,
+    ) -> None:
+        """HA stays up but the lock entity is unavailable for an hour (dead
+        battery / mesh dropout / jamming). That is a failing lock, not an HA
+        restart: when it returns unlocked the pair must stay locked-wins —
+        hub not opened, HA lock commanded."""
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture()
+            real_lock = ha.lock.side_effect
+
+            async def lock_fails(entity_id):
+                return False
+
+            clock = {"t": 1000.0}
+            with patch.object(
+                hs_module, "time", _MonotonicShim(lambda: clock["t"])
+            ):
+                await mgr.poll_once()  # confirmed locked baseline
+                ha.lock.side_effect = lock_fails
+                ha_states["lock.front"] = "unavailable"
+                for _ in range(30):
+                    clock["t"] += 120
+                    mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                    await mgr.poll_once()
+                self.assertNotIn("lock.front", mgr._ha_outage_latched)
+                self.assertIn("lock.front", mgr.fail_safe_pending)
+
+                ha.lock.reset_mock()
+                ha.lock.side_effect = real_lock
+                ha_states["lock.front"] = "unlocked"
+                for _ in range(3):
+                    clock["t"] += 6
+                    mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                    await mgr.poll_once()
+
+            ha.lock.assert_awaited_with("lock.front")
+            self.assertEqual(ha_states["lock.front"], "locked")
+            self.assertNotEqual(rules["dev-hub-1"]["type"], "keep_unlock")
+            access.hold_unlocked.assert_not_awaited()
+        _run(go())
+
+    def test_whole_ha_outage_longer_than_cap_is_not_adopted(self) -> None:
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture()
+            clock = {"t": 1000.0}
+            with patch.object(
+                hs_module, "time", _MonotonicShim(lambda: clock["t"])
+            ):
+                await mgr.poll_once()
+                ha_states["lock.front"] = "unlocked"
+                mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                await mgr.poll_once()
+                ha.connected = False
+                await mgr.poll_once()
+                clock["t"] += hs_module._HA_OUTAGE_ADOPT_MAX + 60
+                await mgr.poll_once()
+                ha.connected = True
+                mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                await mgr.poll_once()
+            ha.lock.assert_awaited_with("lock.front")
+            self.assertEqual(ha_states["lock.front"], "locked")
+        _run(go())
+
+    def test_whole_ha_outage_within_cap_is_adopted(self) -> None:
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture()
+            clock = {"t": 1000.0}
+            with patch.object(
+                hs_module, "time", _MonotonicShim(lambda: clock["t"])
+            ):
+                await mgr.poll_once()
+                ha_states["lock.front"] = "unlocked"
+                mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                await mgr.poll_once()
+                ha.connected = False
+                await mgr.poll_once()
+                clock["t"] += 600  # a slow Core/OS update
+                await mgr.poll_once()
+                ha.connected = True
+                ha_states["lock.front"] = "unavailable"
+                clock["t"] += 60
+                await mgr.poll_once()
+                ha_states["lock.front"] = "unlocked"
+                clock["t"] += 30
+                mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                await mgr.poll_once()
+            ha.lock.assert_not_awaited()
+            self.assertEqual(rules["dev-hub-1"]["type"], "keep_unlock")
+        _run(go())
+
+    def test_adopted_unlock_still_gets_ha_origin_relock_timer(self) -> None:
+        async def go():
+            lock_row = dict(HA_LOCK, relock_on_ha_origin=1)
+            mgr, ha, access, ha_states, rules = self._fixture(
+                lock_row=lock_row
+            )
+            relock = MagicMock()
+            relock.schedule = AsyncMock()
+            mgr._get_relock_manager = lambda: relock
+            mgr._db.get_pending_relock = AsyncMock(return_value=None)
+            await mgr.poll_once()
+            ha_states["lock.front"] = "unlocked"
+            _clear_damping(mgr)
+            await mgr.poll_once()
+            relock.schedule.reset_mock()
+
+            await self._restart_ha(mgr, ha, ha_states, "unlocked")
+
+            ha.lock.assert_not_awaited()
+            # No live timer existed (e.g. it was cancelled/fired): the
+            # opted-in time bound is re-established before mirroring open.
+            relock.schedule.assert_awaited_once()
+            self.assertEqual(rules["dev-hub-1"]["type"], "keep_unlock")
+        _run(go())
+
+
 class TestBidirectionalDamping(unittest.TestCase):
     """Flap/backoff damping must also bound command volume on the
     bidirectional reconcile path — not only the legacy _poll_once path."""
@@ -3676,14 +3943,14 @@ class TestTransitionalHaState(unittest.TestCase):
                 ha_states["lock.front"] = "unavailable"
                 await mgr.poll_once()
                 self.assertNotIn("lock.front", mgr._ha_transition_started)
-                # This poll's own untrusted_state verdict independently
-                # drove HA back locked (ha.lock succeeds in this fixture,
-                # so "unavailable" resolves within the same pass) and
-                # force_lock'd the Access side to match — proof the record
-                # was actually cleared rather than merely untouched.
-                ha.lock.assert_awaited()
-                access.force_lock.assert_awaited()
-                self.assertEqual(rules["dev-hub-1"]["type"], "lock_early")
+                # "unavailable" is HA being unable to report the entity
+                # (restart/dropout), not a bolt fault: the pair is latched
+                # for HA uncertainty only and the HA lock is NOT commanded
+                # (the Access side is already confirmed locked).
+                ha.lock.assert_not_awaited()
+                self.assertIn("lock.front", mgr._ha_outage_latched)
+                self.assertIn("lock.front", mgr._fail_safe_reset_eids)
+                self.assertEqual(rules["dev-hub-1"]["type"], "reset")
 
                 # Long after the ORIGINAL start (t=1000) — well past
                 # _HA_TRANSITION_GRACE measured from there — but the entity
@@ -3698,10 +3965,12 @@ class TestTransitionalHaState(unittest.TestCase):
                 self.assertEqual(applied, 0)
                 ha.lock.assert_not_awaited()
                 access.force_lock.assert_not_awaited()
-                self.assertNotIn("lock.front", mgr._fail_safe_reset_eids)
-                self.assertEqual(rules["dev-hub-1"]["type"], "lock_early")
+                # Still only HA-uncertainty latched — not a real incident.
+                self.assertIn("lock.front", mgr._ha_outage_latched)
+                self.assertEqual(rules["dev-hub-1"]["type"], "reset")
 
-                # And the transition completing is still honored normally.
+                # And the transition completing is still honored normally:
+                # HA's valid reading is adopted, never re-locked.
                 ha_states["lock.front"] = "unlocked"
                 await mgr.poll_once()
                 self.assertEqual(ha_states["lock.front"], "unlocked")

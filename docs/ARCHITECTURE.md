@@ -228,6 +228,21 @@ legacy-derived, or unlocked side keeps the latch, and durable `keep_lock`
 ownership remains queued for a later confirmed `lock_now`. Latched entities
 are surfaced in `hub_sync_fail_safe` in authenticated health.
 
+A latch entered only because Home Assistant could not report the lock — the
+REST outage branch, or a reachable HA returning no state / `unavailable` /
+`unknown` while Access is readable — is tracked separately as HA uncertainty.
+It fails the Access side safe but defers HA lock commands for a bounded grace
+(180 s), and once HA reports a valid state that state is adopted: `locked`
+takes the normal `lock_now` release with no HA command, `unlocked` is mirrored
+as an HA-origin change (re-establishing the opt-in HA-origin re-lock timer).
+Adoptability is bounded: an entity that stays unreported past the 180 s grace
+while HA is reachable, or any HA-uncertainty latch older than 900 s
+(`_HA_OUTAGE_ADOPT_MAX`, sized for a Core/OS update with host reboot), is
+converted into an ordinary latch. Any genuine fail-safe cause does the same. The app option
+`relock_after_ha_outage` restores strict locked-wins recovery. Overdue durable
+re-locks recovered after an outage send no command when HA already reports
+`locked`.
+
 Pairing resolution is snapshotted per convergence pass. When a mapping changes,
 removed hubs enter the confirmed-safe queue before the newly paired hub may be
 held open, and any expansion invalidates the old applied-state cache so new

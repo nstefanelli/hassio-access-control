@@ -257,10 +257,21 @@ boundaries:
 - an unbaselined mismatch, unreadable side, multi-hub disagreement, or opposing
   concurrent HA/Access changes resolves locked; only a verified active Access
   schedule with an unlocked relay can establish an unlocked startup baseline;
+- Home Assistant being unable to report a lock (REST outage, or the entity
+  `unavailable`/`unknown`/unreadable while HA is reachable) is HA
+  *uncertainty*: the Access side is held `keep_lock`, HA lock commands are
+  deferred for at most 180 s, and with `relock_after_ha_outage: false` (the
+  default) HA's next valid reading is adopted — `locked` releases with no HA
+  command, `unlocked` is mirrored as an HA-origin change. Adoption is bounded:
+  an entity still unreported after the 180 s grace, or an uncertainty older
+  than 15 minutes, becomes an ordinary locked-wins latch, as does any genuine
+  conflict, unreadable Access side, lockdown, or shared-hub conflict. Setting
+  `relock_after_ha_outage: true` always uses the strict release below;
 - lockdown uses `keep_lock` to close a hub previously held open by sync rather
   than `reset`, which could reactivate a schedule;
-- releasing the locked-wins fail-safe latch requires HA `locked` plus every
-  paired hub's raw official-API relay `locked`. Lockdown acknowledgement
+- outside that bounded HA-uncertainty adoption, releasing the locked-wins
+  fail-safe latch requires HA `locked` plus every paired hub's raw
+  official-API relay `locked`. Lockdown acknowledgement
   requires `keep_lock` plus those raw relay observations and, when the HA
   command path is available, HA `locked`; during an HA outage the Access relay
   is the fail-safe boundary. A private rule-derived state, including a

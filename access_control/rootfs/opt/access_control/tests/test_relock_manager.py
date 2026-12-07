@@ -78,9 +78,25 @@ def _set_pending_rows(db: MagicMock, rows: list[dict]) -> None:
 
 
 def _make_ha(ok: bool = True) -> MagicMock:
+    """HA fake whose entity starts ``unlocked``; a successful lock locks it.
+
+    Stateful so the overdue-recovery "already locked → no command" precheck
+    sees the door as still open until a lock command actually lands.
+    """
     ha = MagicMock()
-    ha.lock = AsyncMock(return_value=ok)
-    ha.get_entity_state = AsyncMock(return_value="locked")
+    states: dict[str, str] = {}
+
+    async def lock(entity_id):
+        if ok:
+            states[entity_id] = "locked"
+        return ok
+
+    async def get_entity_state(entity_id):
+        return states.get(entity_id, "unlocked")
+
+    ha._states = states
+    ha.lock = AsyncMock(side_effect=lock)
+    ha.get_entity_state = AsyncMock(side_effect=get_entity_state)
     ha.fire_event = AsyncMock(return_value=True)
     return ha
 
@@ -723,6 +739,7 @@ class TestRelockManagerRecoveryConcurrency(unittest.TestCase):
             async def slow_lock(entity_id):
                 lock_started.set()
                 await release_lock.wait()
+                ha._states[entity_id] = "locked"
                 return True
 
             ha.lock = AsyncMock(side_effect=slow_lock)
@@ -969,6 +986,62 @@ class TestPendingRelockStatus(unittest.TestCase):
         _run(go())
 
 
+class TestOverdueRelockAfterHaRestart(unittest.TestCase):
+    """A relock whose deadline elapsed during an HA outage still fires on
+    recovery, but never re-throws a bolt HA already reports locked."""
+
+    def _row(self):
+        return {
+            "entity_id": "lock.back",
+            "lock_id": 1,
+            "lock_name": "Back Door",
+            "source": "remote",
+            "deadline": time.time() - 120,
+            "created_at": time.time() - 150,
+        }
+
+    def test_elapsed_pending_relock_fires_on_recovery(self) -> None:
+        async def go():
+            db = _make_db()
+            _set_pending_rows(db, [self._row()])
+            ha = _make_ha(ok=True)  # door still reported unlocked
+            mgr = RelockManager(db=db, ha_client_getter=lambda: ha)
+            await mgr.rehydrate()
+            ha.lock.assert_awaited_once_with("lock.back")
+            self.assertEqual(ha._states["lock.back"], "locked")
+            self.assertEqual(db._pending, {})
+        _run(go())
+
+    def test_elapsed_relock_on_already_locked_door_sends_no_command(self) -> None:
+        async def go():
+            db = _make_db()
+            _set_pending_rows(db, [self._row()])
+            ha = _make_ha(ok=True)
+            ha._states["lock.back"] = "locked"
+            on_locked = MagicMock()
+            mgr = RelockManager(
+                db=db, ha_client_getter=lambda: ha, on_locked=on_locked
+            )
+            await mgr.rehydrate()
+            ha.lock.assert_not_awaited()
+            self.assertEqual(db._pending, {})
+            on_locked.assert_called_once_with("lock.back")
+        _run(go())
+
+    def test_unreadable_state_still_attempts_the_relock(self) -> None:
+        async def go():
+            db = _make_db()
+            _set_pending_rows(db, [self._row()])
+            ha = _make_ha(ok=True)
+            ha.get_entity_state = AsyncMock(
+                side_effect=[None, "locked", "locked", "locked"]
+            )
+            mgr = RelockManager(db=db, ha_client_getter=lambda: ha)
+            await mgr.rehydrate()
+            ha.lock.assert_awaited_once_with("lock.back")
+        _run(go())
+
+
 class TestRelockOverdueRenotify(unittest.TestCase):
     """Change 3(a): a stuck overdue relock re-fires its failure event on a
     bounded per-entity cadence, and clears on success."""
@@ -1016,7 +1089,11 @@ class TestRelockOverdueRenotify(unittest.TestCase):
                 await mgr.sweep_overdue()
                 self.assertIn("lock.foo", mgr._overdue_notified_at)
                 # HA recovers; the overdue row locks and the cadence resets.
-                ha.lock = AsyncMock(return_value=True)
+                async def lock_ok(entity_id):
+                    ha._states[entity_id] = "locked"
+                    return True
+
+                ha.lock = AsyncMock(side_effect=lock_ok)
                 await mgr.sweep_overdue()
             self.assertNotIn("lock.foo", mgr._overdue_notified_at)
         _run(go())

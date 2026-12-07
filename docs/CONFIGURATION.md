@@ -42,12 +42,13 @@ specific; do not assume a path from a different HAOS release.
 
 ## App options
 
-`access_control/config.yaml` exposes two Supervisor options:
+`access_control/config.yaml` exposes three Supervisor options:
 
 | Option | Default | Meaning |
 |---|---:|---|
 | `log_level` | `info` | `trace`, `debug`, `info`, `notice`, `warning`, `error`, or `fatal`. `notice` maps to uvicorn `info`; `fatal` maps to `critical`. |
 | `use_supervisor_api` | `true` | Inject `http://supervisor/core` and the rotating Supervisor token as a complete HA credential pair. Disable only to use a different HA instance with a long-lived token. |
+| `relock_after_ha_outage` | `false` | Bidirectional hub sync only. `false`: after an HA restart/outage the HA lock's reported state is adopted (a deliberately unlocked door stays unlocked; a locked one gets no command). `true`: the 1.8.0-and-earlier locked-wins behaviour — the HA lock is locked once HA reports a valid state again. |
 
 The UI listens on container port `8080`. There is no host port in the supplied
 manifest. The manifest enables Ingress, HA authentication, the HA Core API, and
@@ -298,7 +299,12 @@ Access proves an active `schedule` and an unlocked relay. Thereafter, one-sided
 changes win, matching simultaneous changes converge, and opposing simultaneous
 changes lock. HA/Access disconnects, read exceptions, unknown states, multi-hub
 disagreement, and expired momentary-unlock ownership also lock rather than
-open. Lockdown uses `keep_lock`, refuses every open command under the shared
+open. An HA outage (HA unreachable, or the entity `unavailable`/`unknown`)
+fails only the Access side safe; the HA lock is not commanded for up to 180 s,
+and once HA reports a valid state that state is adopted rather than re-locked
+unless `relock_after_ha_outage` is enabled. Adoption ends when the entity stays
+`unavailable`/`unknown` past that grace while HA is reachable, or 15 minutes
+after a whole-HA outage began; the pair is then locked-wins. Lockdown uses `keep_lock`, refuses every open command under the shared
 barrier, and remains unresolved/observable until the safe direction is
 confirmed.
 

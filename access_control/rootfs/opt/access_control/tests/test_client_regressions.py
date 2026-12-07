@@ -260,6 +260,59 @@ class AccessClientRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.connected)
         self.assertEqual(session.topology_requests, 0)
 
+    async def test_expired_session_reauthenticates_once_during_reverify(self) -> None:
+        """Periodic topology resync: a 401 on the cached session's identity
+        read re-logs in once (re-verifying the site) instead of failing."""
+        client = AccessClient("unvr.local", "service", "secret")
+        responses = [
+            _Response(payload={"data": {"site_id": "site-a"}}),  # login
+            _Response(status=401),  # reverify on the expired session
+            _Response(payload={"data": {"site_id": "site-a"}}),  # re-login
+        ]
+        session = _IdentitySession([])
+        session.get = lambda *_a, **_k: responses.pop(0)
+        client._session = session
+        await client.login()
+        original = client.console_identity
+
+        self.assertEqual(await client.verify_console_identity(), original)
+        self.assertTrue(client.connected)
+        self.assertEqual(responses, [])
+
+    async def test_reauth_after_expiry_still_rejects_changed_site(self) -> None:
+        client = AccessClient("unvr.local", "service", "secret")
+        responses = [
+            _Response(payload={"data": {"site_id": "site-a"}}),
+            _Response(status=401),
+            _Response(payload={"data": {"site_id": "site-b"}}),
+            _Response(payload={"data": {"site_id": "site-b"}}),  # topology
+        ]
+        session = _IdentitySession([])
+        session.get = lambda *_a, **_k: responses.pop(0)
+        client._session = session
+        await client.login()
+
+        with self.assertRaisesRegex(AccessClientError, "site identity"):
+            await client.verify_console_identity()
+        self.assertFalse(client.connected)
+        self.assertTrue(client._auth_permanently_failed)
+
+    async def test_repeated_auth_failure_after_reauth_propagates(self) -> None:
+        client = AccessClient("unvr.local", "service", "secret")
+        responses = [
+            _Response(payload={"data": {"site_id": "site-a"}}),
+            _Response(status=401),
+            _Response(status=401),
+        ]
+        session = _IdentitySession([])
+        session.get = lambda *_a, **_k: responses.pop(0)
+        client._session = session
+        await client.login()
+
+        with self.assertRaisesRegex(AccessClientError, "Authentication failed"):
+            await client.verify_console_identity()
+        self.assertFalse(client.connected)
+
     async def test_websocket_reconnect_revalidates_cached_identity(self) -> None:
         client = AccessClient("unvr.local", "service", "secret")
         client._session = _IdentitySession(["site-a", "site-b", "site-b"])

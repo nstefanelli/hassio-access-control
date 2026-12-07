@@ -14,6 +14,9 @@ canonical, versioned guide set starts at the
    narrowest roles that work.
 3. Leave `use_supervisor_api: true` for the standard deployment. Supervisor
    supplies the HA URL/token and the form hides long-lived-token fields.
+   Leave `relock_after_ha_outage: false` unless you want bidirectionally
+   synced HA locks forced locked whenever Home Assistant returns from a
+   restart or outage (see [hub sync](#optional-bidirectional-hub-sync)).
 4. Create a token under **Access → Settings → General → Advanced → API Token**
    with `view:space` and `edit:space`, and enter it during setup or later under
    Settings. It enables the official local API's schedule-aware commands,
@@ -159,6 +162,27 @@ ownership write blocks opening; during lockdown the app still attempts the
 safer `keep_lock`, leaves enforcement unresolved, and retries persistence.
 After an uncertain restart, either recorded override is first driven toward
 `keep_lock`. An unconfirmed replacement stays durable and observable.
+
+Home Assistant restarts and outages are handled as HA *uncertainty*, not as a
+conflict. While HA is unreachable, or reachable but unable to report the lock
+(`unavailable`/`unknown` while its integration reloads), the paired Access
+hub is failed safe with `keep_lock`, but the HA lock itself is not commanded
+for up to 180 seconds: such a call can only fail, or land blind on the
+deadbolt the moment its integration reconnects. When HA reports a valid state
+again it is adopted: `locked` needs no HA command (only the hub's `keep_lock`
+is replaced by `lock_now`), and `unlocked` — a person's deliberate unlock — is
+mirrored to the hub like any HA-origin change (including the opt-in
+HA-origin re-lock timer) instead of being re-locked. Adoption is bounded: an
+entity HA reports `unavailable`/`unknown` for longer than the 180-second grace
+(a dead battery, mesh dropout, or jamming rather than a restart) loses
+adoptability and fails closed — HA is commanded locked and the hub stays
+locked until HA reports `locked` — and a whole-HA outage is adoptable for at
+most 15 minutes from its start (a Core restart or Core/OS update). Any genuine
+incident (conflict, unreadable Access side, lockdown, shared hub) keeps the
+strict release below. A durable re-lock whose deadline elapsed during the
+outage still fires on recovery, unless HA already reports the lock `locked`.
+The app option `relock_after_ha_outage: true` restores the previous behaviour
+of locking the HA lock after every outage.
 
 Releasing the fail-safe latch requires HA `locked` and every paired hub's raw
 official-API relay `locked`. Lockdown acknowledgement requires `keep_lock` plus
