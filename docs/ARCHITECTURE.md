@@ -235,7 +235,10 @@ It fails the Access side safe but defers HA lock commands for a bounded grace
 (180 s), and once HA reports a valid state that state is adopted: `locked`
 takes the normal `lock_now` release with no HA command, `unlocked` is mirrored
 as an HA-origin change (re-establishing the opt-in HA-origin re-lock timer).
-Any genuine fail-safe cause converts it into an ordinary latch. The app option
+Adoptability is bounded: an entity that stays unreported past the 180 s grace
+while HA is reachable, or any HA-uncertainty latch older than 900 s
+(`_HA_OUTAGE_ADOPT_MAX`, sized for a Core/OS update with host reboot), is
+converted into an ordinary latch. Any genuine fail-safe cause does the same. The app option
 `relock_after_ha_outage` restores strict locked-wins recovery. Overdue durable
 re-locks recovered after an outage send no command when HA already reports
 `locked`.

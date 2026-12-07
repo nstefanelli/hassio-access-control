@@ -230,6 +230,149 @@ class EventDispatchTests(unittest.TestCase):
 
         self._run_in_lifespan(body)
 
+    def test_any_non_access_result_is_dropped(self) -> None:
+        """Allow-list: an unknown non-ACCESS result on an unlock event must
+        not reach the grant engine either."""
+        async def body(app):
+            app.state.event_topology_ready = True
+            engine = _make_engine_mock()
+            app.state.auth_engine = engine
+            for i, result in enumerate(("FAILED", "TIMEOUT", "REX", 0)):
+                app.state.on_access_event(
+                    self._access_log(result, event_id=f"x-{i}", ulp=f"u-{i}")
+                )
+            await asyncio.sleep(0.2)
+            engine.process_event.assert_not_awaited()
+            app.state.on_access_event(
+                self._access_log("access", event_id="ok", ulp="u-ok")
+            )
+            await asyncio.sleep(0.2)
+            self.assertEqual(engine.process_event.await_count, 1)
+
+        self._run_in_lifespan(body)
+
+    def test_legacy_entry_path_filters_result(self) -> None:
+        async def body(app):
+            app.state.event_topology_ready = True
+            engine = _make_engine_mock()
+            app.state.auth_engine = engine
+            app.state.on_access_event({
+                "event": "entry",
+                "data": {"ulp_id": "u-1", "location_id": "door-loc-1",
+                         "result": "FAILED"},
+            })
+            await asyncio.sleep(0.1)
+            engine.process_event.assert_not_awaited()
+            for ulp, data in (
+                ("u-2", {"result": "ACCESS"}),
+                ("u-3", {}),
+            ):
+                app.state.on_access_event({
+                    "event": "entry",
+                    "data": {"ulp_id": ulp, "location_id": "door-loc-1",
+                             **data},
+                })
+            await asyncio.sleep(0.2)
+            self.assertEqual(engine.process_event.await_count, 2)
+
+        self._run_in_lifespan(body)
+
+    def test_legacy_remote_unlock_path_filters_result(self) -> None:
+        async def body(app):
+            app.state.event_topology_ready = True
+            engine = _make_engine_mock()
+            engine.get_locks_for_location = AsyncMock(return_value=[{
+                "id": 5, "type": "ha_external", "entity_id": "lock.front",
+                "name": "Front Deadbolt", "relock_on_remote": 1,
+                "relock_duration": 30,
+            }])
+            app.state.auth_engine = engine
+            rm = MagicMock()
+            rm.schedule = AsyncMock()
+            app.state.relock_manager = rm
+            app.state.on_access_event({
+                "event": "remote_unlock",
+                "data": {"ulp_id": "u-1", "location_id": "door-loc-1",
+                         "result": "BLOCKED"},
+            })
+            await asyncio.sleep(0.2)
+            rm.schedule.assert_not_awaited()
+            app.state.on_access_event({
+                "event": "remote_unlock",
+                "data": {"ulp_id": "u-2", "location_id": "door-loc-1",
+                         "result": "ACCESS"},
+            })
+            await asyncio.sleep(0.2)
+            rm.schedule.assert_awaited_once()
+
+        self._run_in_lifespan(body)
+
+    def test_copy_arriving_while_first_grant_in_flight_is_suppressed(self) -> None:
+        app_module = self.modules["access_control.main"]
+
+        async def body(app):
+            app.state.event_topology_ready = True
+            engine = _make_engine_mock()
+            release = asyncio.Event()
+            granted = {"granted": True, "user_name": "User", "reason": "ok",
+                       "locks": ["Front Door"]}
+
+            async def slow(**_kwargs):
+                await release.wait()
+                return granted
+
+            engine.process_event = AsyncMock(side_effect=slow)
+            app.state.auth_engine = engine
+            app.state.camera_to_location = {"cam-1": "door-loc-1"}
+            clock, fake = self._with_fake_clock(app_module)
+            original = app_module.time
+            app_module.time = fake
+            try:
+                app.state.on_protect_event({
+                    "event": "door_access", "camera_id": "cam-1",
+                    "ulp_id": "u-1", "open_success": True,
+                })
+                await asyncio.sleep(0.05)
+                clock["t"] += 6.0  # past the 3 s window, grant still running
+                app.state.on_access_event(self._access_log("ACCESS"))
+                await asyncio.sleep(0.05)
+                release.set()
+                await asyncio.sleep(0.1)
+                self.assertEqual(engine.process_event.await_count, 1)
+            finally:
+                app_module.time = original
+
+        self._run_in_lifespan(body)
+
+    def test_denied_first_evaluation_clears_in_flight_marker(self) -> None:
+        app_module = self.modules["access_control.main"]
+
+        async def body(app):
+            app.state.event_topology_ready = True
+            engine = _make_engine_mock()
+            engine.process_event = AsyncMock(side_effect=RuntimeError("boom"))
+            app.state.auth_engine = engine
+            clock, fake = self._with_fake_clock(app_module)
+            original = app_module.time
+            app_module.time = fake
+            try:
+                app.state.on_access_event(self._access_log("ACCESS"))
+                await asyncio.sleep(0.1)
+                clock["t"] += 4.0
+                engine.process_event = AsyncMock(return_value={
+                    "granted": True, "user_name": "User", "reason": "ok",
+                    "locks": [],
+                })
+                app.state.on_access_event(
+                    self._access_log("ACCESS", event_id="evt-retry")
+                )
+                await asyncio.sleep(0.1)
+                engine.process_event.assert_awaited_once()
+            finally:
+                app_module.time = original
+
+        self._run_in_lifespan(body)
+
     def test_access_and_missing_result_still_reach_grant_engine(self) -> None:
         async def body(app):
             app.state.event_topology_ready = True

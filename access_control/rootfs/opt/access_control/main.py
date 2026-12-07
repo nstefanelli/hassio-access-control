@@ -164,8 +164,9 @@ async def _persist_resolved_secret_key_metadata(
 # Repeat-grant suppression window for one user+location (see _is_duplicate).
 _GRANT_DEDUP_WINDOW = 15.0
 
-# Access log ``result`` values that mean the attempt was refused.
-_DENIED_RESULTS = frozenset({"BLOCKED", "DENIED"})
+# Upper bound on how long an in-flight evaluation suppresses a cross-path
+# copy of the same entry (a stuck task must not block a user indefinitely).
+_GRANT_INFLIGHT_MAX = 60.0
 
 # Log retention cadence: first prune soon after startup, then daily.
 _LOG_RETENTION_INITIAL_DELAY = 300.0
@@ -173,9 +174,19 @@ _LOG_RETENTION_INTERVAL = 86400.0
 _LOG_RETENTION_DAYS = 90
 
 
-def _is_explicit_denial(result: object) -> bool:
-    """True only for an explicit Access denial; missing/other is not."""
-    return isinstance(result, str) and result.strip().upper() in _DENIED_RESULTS
+def _is_non_access_result(result: object) -> bool:
+    """True when Access reported a result other than ``ACCESS``.
+
+    Allow-list, not deny-list: any present result that is not ``ACCESS``
+    (BLOCKED, DENIED, or a value a newer firmware invents) keeps the event out
+    of the grant engine. A missing/empty result (legacy payloads) still flows.
+    """
+    if result is None:
+        return False
+    if isinstance(result, str):
+        normalized = result.strip().upper()
+        return bool(normalized) and normalized != "ACCESS"
+    return True
 
 
 async def _log_retention_loop(db, *, sleep=asyncio.sleep) -> None:
@@ -396,9 +407,21 @@ async def _lifespan_inner(app: FastAPI):
     # a genuine retry is not suppressed.
     _recent_grants: dict[str, float] = {}
 
+    # ``ulp_id:location_id`` → monotonic dispatch time of an evaluation that
+    # has not returned yet. process_event can take seconds (HA command +
+    # confirmation), so the 15 s grant marker alone left a gap in which a
+    # cross-path copy arriving after the 3 s window was evaluated again.
+    _inflight_grants: dict[str, float] = {}
+
+    def _begin_evaluation(ulp_id: str, location_id: str) -> None:
+        _inflight_grants[f"{ulp_id}:{location_id}"] = time.monotonic()
+
     def _record_grant(ulp_id: str, location_id: str, result: object) -> None:
+        """Finish an evaluation: drop the in-flight marker, keep a grant."""
+        key = f"{ulp_id}:{location_id}"
+        _inflight_grants.pop(key, None)
         if isinstance(result, dict) and result.get("granted"):
-            _recent_grants[f"{ulp_id}:{location_id}"] = time.monotonic()
+            _recent_grants[key] = time.monotonic()
 
     def _is_duplicate(ulp_id: str, location_id: str, event_id: str = "") -> bool:
         """
@@ -423,9 +446,20 @@ async def _lifespan_inner(app: FastAPI):
         for k in list(_recent_grants):
             if now - _recent_grants[k] > _GRANT_DEDUP_WINDOW:
                 del _recent_grants[k]
+        for k in list(_inflight_grants):
+            if now - _inflight_grants[k] > _GRANT_INFLIGHT_MAX:
+                del _inflight_grants[k]
 
         key_loc = f"{ulp_id}:{location_id}"
         if key_loc in _recent_events:
+            return True
+        if key_loc in _inflight_grants:
+            logger.info(
+                "Suppressing repeat entry for %s at %s: evaluation of the "
+                "first copy still in progress",
+                ulp_id,
+                location_id,
+            )
             return True
         if key_loc in _recent_grants:
             logger.info(
@@ -685,12 +719,12 @@ async def _lifespan_inner(app: FastAPI):
                 _queue_access_state_reconcile(location_id, evt_type)
                 return
             result = data.get("result", "") or evt.get("result", "")
-            if _is_explicit_denial(result):
+            if _is_non_access_result(result):
                 # Denied/blocked attempts must never enter the grant engine
-                # (END-TO-END-REVIEW-2026-07-18). Only an explicit denial is
-                # rejected; legacy payloads without a result are unaffected.
+                # (END-TO-END-REVIEW-2026-07-18). Any present result other
+                # than ACCESS is rejected; payloads without one still flow.
                 logger.info(
-                    "Access event ignored: %s at %s denied by Access "
+                    "Access event ignored: %s at %s not granted by Access "
                     "(result=%s)",
                     meta.get("actor", {}).get("display_name")
                     or meta.get("actor", {}).get("id", ""),
@@ -698,7 +732,7 @@ async def _lifespan_inner(app: FastAPI):
                     result,
                 )
                 return
-            if "unlock" not in evt_type and result != "ACCESS":
+            if "unlock" not in evt_type and str(result).strip().upper() != "ACCESS":
                 return
 
             actor = meta.get("actor", {})
@@ -732,9 +766,9 @@ async def _lifespan_inner(app: FastAPI):
             data = message.get("data", {})
             if not isinstance(data, dict):
                 return
-            if _is_explicit_denial(data.get("result")):
+            if _is_non_access_result(data.get("result")):
                 logger.info(
-                    "Access %s event ignored: denied by Access (result=%s)",
+                    "Access %s event ignored: not granted by Access (result=%s)",
                     event_type,
                     data.get("result"),
                 )
@@ -997,11 +1031,15 @@ async def _lifespan_inner(app: FastAPI):
             return
 
         async def _gated():
-            async with _event_semaphore:
-                result = await auth_engine.process_event(ulp_id=ulp_id, location_id=location_id, method=method)
+            result = None
+            try:
+                async with _event_semaphore:
+                    result = await auth_engine.process_event(ulp_id=ulp_id, location_id=location_id, method=method)
+                    return result
+            finally:
                 _record_grant(ulp_id, location_id, result)
-                return result
 
+        _begin_evaluation(ulp_id, location_id)
         task = asyncio.create_task(_gated(), name=f"process-event-{ulp_id}")
         _track_event_task(task)
 
@@ -1052,11 +1090,15 @@ async def _lifespan_inner(app: FastAPI):
             logger.info("Fast-path doorAccess: %s at %s", message.get("display_name", ulp_id), message.get("door_name", ""))
 
             async def _gated_protect():
-                async with _event_semaphore:
-                    result = await auth_engine.process_event(ulp_id=ulp_id, location_id=location_id, method="access_device")
+                result = None
+                try:
+                    async with _event_semaphore:
+                        result = await auth_engine.process_event(ulp_id=ulp_id, location_id=location_id, method="access_device")
+                        return result
+                finally:
                     _record_grant(ulp_id, location_id, result)
-                    return result
 
+            _begin_evaluation(ulp_id, location_id)
             task = asyncio.create_task(_gated_protect(), name=f"door-access-{ulp_id}")
             _track_event_task(task)
             return
@@ -1095,13 +1137,17 @@ async def _lifespan_inner(app: FastAPI):
                 return
 
             async def _gated_protect_cred():
-                async with _event_semaphore:
-                    result = await _handle_protect_access(
-                        auth_engine, camera_id, ulp_id, event
-                    )
+                result = None
+                try:
+                    async with _event_semaphore:
+                        result = await _handle_protect_access(
+                            auth_engine, camera_id, ulp_id, event
+                        )
+                        return result
+                finally:
                     _record_grant(ulp_id, dedup_location, result)
-                    return result
 
+            _begin_evaluation(ulp_id, dedup_location)
             task = asyncio.create_task(
                 _gated_protect_cred(),
                 name=f"protect-{event}-{camera_id}",

@@ -188,6 +188,20 @@ _HA_TRANSITION_GRACE = 30.0
 _HA_UNREPORTED_STATES = frozenset({"unavailable", "unknown"})
 _HA_UNREPORTED_GRACE = 180.0
 
+# Adoptability bounds for an HA-uncertainty-only latch. Adopting HA's
+# reported state after the latch is only defensible while the gap looks like
+# an HA restart/reload, not a failing lock:
+# - an entity HA itself reports unavailable/unknown (or fails to read) while
+#   HA is reachable stops being adoptable as soon as _HA_UNREPORTED_GRACE
+#   expires — a dead battery, Z-Wave/Zigbee/Matter dropout or RF jamming
+#   then falls back to strict locked-wins (HA lock commanded, hub locked);
+# - a whole-HA outage (REST unreachable) is adoptable for at most
+#   _HA_OUTAGE_ADOPT_MAX seconds from the start of the uncertainty, which
+#   covers a Core restart (typically 1-3 min) and a Core/OS update with host
+#   reboot (typically under 10 min). Anything longer is treated as an
+#   incident: HA's first valid reading after it must be "locked" to release.
+_HA_OUTAGE_ADOPT_MAX = 900.0
+
 # While NO lock is opted into hub sync and nothing is held/pending, the poll
 # loop has nothing to do; re-check the lock table for a newly enabled sync on
 # this cadence instead of running the full read every 5s poll. Any tracked
@@ -355,6 +369,9 @@ class HubSyncManager:
         # shared hub, missing re-lock owner, persistence failure) removes the
         # entity from this set so the strict locked-wins release applies.
         self._ha_outage_latched: set[str] = set()
+        # eid → monotonic time its current HA-uncertainty-only latch began.
+        # Bounds adoptability by _HA_OUTAGE_ADOPT_MAX.
+        self._ha_outage_latched_at: dict[str, float] = {}
         # entity_id → monotonic time HA was first seen reachable but unable to
         # report this entity (see _HA_UNREPORTED_STATES). Bounds the window in
         # which the HA lock is not commanded; reset by a valid reading and by
@@ -2133,6 +2150,20 @@ class HubSyncManager:
         else:
             self._ha_unreported_since.pop(eid, None)
             defer_ha_command = False
+        if eid in self._ha_outage_latched and (
+            # An entity HA reports unavailable past the grace is a failing
+            # lock, not a restart: strict locked-wins from here on.
+            (ha_unreported and not defer_ha_command)
+            or now - self._ha_outage_latched_at.get(eid, now)
+            > _HA_OUTAGE_ADOPT_MAX
+        ):
+            _LOGGER.warning(
+                "Hub sync: Home Assistant could not report %s for too long — "
+                "no longer adopting its state; the pair stays locked-wins "
+                "until HA reports locked",
+                lock.get("name", eid),
+            )
+            self._ha_outage_latched.discard(eid)
         # HA is back and reports a deliberate unlock (thumb-turn, keypad, app)
         # for a pair latched solely by HA's unavailability. That reading is
         # trustworthy again; the outage keep_lock we wrote is our own
@@ -2164,7 +2195,7 @@ class HubSyncManager:
             # is readable is HA uncertainty, not a conflict.
             source = (
                 "ha_unreported"
-                if ha_unreported and valid_access
+                if ha_unreported and valid_access and defer_ha_command
                 else "untrusted_state"
             )
             fail_safe = True
@@ -3418,6 +3449,7 @@ class HubSyncManager:
         self._last_persisted_convergence.pop(eid, None)
         self._ha_outage_locked.pop(eid, None)
         self._ha_outage_latched.discard(eid)
+        self._ha_outage_latched_at.pop(eid, None)
         self._ha_unreported_since.pop(eid, None)
         self._access_momentary_until.pop(eid, None)
         self._app_initiated_until.pop(eid, None)
@@ -3457,11 +3489,11 @@ class HubSyncManager:
         already held for a genuine incident, which must keep its strict
         release (HA locked + relay locked).
         """
-        if (
-            eid not in self._fail_safe_reset_eids
-            or eid in self._ha_outage_latched
-        ):
+        if eid not in self._fail_safe_reset_eids:
             self._ha_outage_latched.add(eid)
+            self._ha_outage_latched_at[eid] = time.monotonic()
+        elif eid in self._ha_outage_latched:
+            self._ha_outage_latched_at.setdefault(eid, time.monotonic())
         self._fail_safe_reset_eids.add(eid)
 
     @staticmethod

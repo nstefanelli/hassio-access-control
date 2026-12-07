@@ -172,8 +172,12 @@ deadbolt the moment its integration reconnects. When HA reports a valid state
 again it is adopted: `locked` needs no HA command (only the hub's `keep_lock`
 is replaced by `lock_now`), and `unlocked` — a person's deliberate unlock — is
 mirrored to the hub like any HA-origin change (including the opt-in
-HA-origin re-lock timer) instead of being re-locked. An entity that stays
-`unavailable`/`unknown` past the grace still fails closed, and any genuine
+HA-origin re-lock timer) instead of being re-locked. Adoption is bounded: an
+entity HA reports `unavailable`/`unknown` for longer than the 180-second grace
+(a dead battery, mesh dropout, or jamming rather than a restart) loses
+adoptability and fails closed — HA is commanded locked and the hub stays
+locked until HA reports `locked` — and a whole-HA outage is adoptable for at
+most 15 minutes from its start (a Core restart or Core/OS update). Any genuine
 incident (conflict, unreadable Access side, lockdown, shared hub) keeps the
 strict release below. A durable re-lock whose deadline elapsed during the
 outage still fires on recovery, unless HA already reports the lock `locked`.

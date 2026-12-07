@@ -1940,6 +1940,97 @@ class TestHaRestartAdoptsHaState(unittest.TestCase):
             self.assertEqual(mgr.fail_safe_pending, ())
         _run(go())
 
+    def test_entity_unavailable_past_grace_then_unlocked_stays_fail_closed(
+        self,
+    ) -> None:
+        """HA stays up but the lock entity is unavailable for an hour (dead
+        battery / mesh dropout / jamming). That is a failing lock, not an HA
+        restart: when it returns unlocked the pair must stay locked-wins —
+        hub not opened, HA lock commanded."""
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture()
+            real_lock = ha.lock.side_effect
+
+            async def lock_fails(entity_id):
+                return False
+
+            clock = {"t": 1000.0}
+            with patch.object(
+                hs_module, "time", _MonotonicShim(lambda: clock["t"])
+            ):
+                await mgr.poll_once()  # confirmed locked baseline
+                ha.lock.side_effect = lock_fails
+                ha_states["lock.front"] = "unavailable"
+                for _ in range(30):
+                    clock["t"] += 120
+                    mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                    await mgr.poll_once()
+                self.assertNotIn("lock.front", mgr._ha_outage_latched)
+                self.assertIn("lock.front", mgr.fail_safe_pending)
+
+                ha.lock.reset_mock()
+                ha.lock.side_effect = real_lock
+                ha_states["lock.front"] = "unlocked"
+                for _ in range(3):
+                    clock["t"] += 6
+                    mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                    await mgr.poll_once()
+
+            ha.lock.assert_awaited_with("lock.front")
+            self.assertEqual(ha_states["lock.front"], "locked")
+            self.assertNotEqual(rules["dev-hub-1"]["type"], "keep_unlock")
+            access.hold_unlocked.assert_not_awaited()
+        _run(go())
+
+    def test_whole_ha_outage_longer_than_cap_is_not_adopted(self) -> None:
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture()
+            clock = {"t": 1000.0}
+            with patch.object(
+                hs_module, "time", _MonotonicShim(lambda: clock["t"])
+            ):
+                await mgr.poll_once()
+                ha_states["lock.front"] = "unlocked"
+                mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                await mgr.poll_once()
+                ha.connected = False
+                await mgr.poll_once()
+                clock["t"] += hs_module._HA_OUTAGE_ADOPT_MAX + 60
+                await mgr.poll_once()
+                ha.connected = True
+                mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                await mgr.poll_once()
+            ha.lock.assert_awaited_with("lock.front")
+            self.assertEqual(ha_states["lock.front"], "locked")
+        _run(go())
+
+    def test_whole_ha_outage_within_cap_is_adopted(self) -> None:
+        async def go():
+            mgr, ha, access, ha_states, rules = self._fixture()
+            clock = {"t": 1000.0}
+            with patch.object(
+                hs_module, "time", _MonotonicShim(lambda: clock["t"])
+            ):
+                await mgr.poll_once()
+                ha_states["lock.front"] = "unlocked"
+                mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                await mgr.poll_once()
+                ha.connected = False
+                await mgr.poll_once()
+                clock["t"] += 600  # a slow Core/OS update
+                await mgr.poll_once()
+                ha.connected = True
+                ha_states["lock.front"] = "unavailable"
+                clock["t"] += 60
+                await mgr.poll_once()
+                ha_states["lock.front"] = "unlocked"
+                clock["t"] += 30
+                mgr._last_applied_at["lock.front"] = clock["t"] - 100
+                await mgr.poll_once()
+            ha.lock.assert_not_awaited()
+            self.assertEqual(rules["dev-hub-1"]["type"], "keep_unlock")
+        _run(go())
+
     def test_adopted_unlock_still_gets_ha_origin_relock_timer(self) -> None:
         async def go():
             lock_row = dict(HA_LOCK, relock_on_ha_origin=1)
